@@ -28,6 +28,17 @@ def parse_args(input_args=None):
         help="Variant of the model files of the pretrained model identifier from huggingface.co/models, 'e.g.' fp16",
     )
     parser.add_argument(
+        "--mixed_precision",
+        type=str,
+        default=None,
+        choices=["no", "fp16", "bf16"],
+        help=(
+            "Whether to use mixed precision. Choose between fp16 and bf16 (bfloat16). Bf16 requires PyTorch >="
+            " 1.10.and an Nvidia Ampere GPU.  Default to the value of accelerate config of the current system or the"
+            " flag passed with the `accelerate.launch` command. Use this argument to override the accelerate config."
+        ),
+    )
+    parser.add_argument(
         "--bnb_quantization_config_path",
         type=str,
         default=None,
@@ -81,6 +92,11 @@ def parse_args(input_args=None):
 
 def main():
     args = parse_args()
+    weight_dtype = {
+        "no": torch.float32,
+        "fp16": torch.float16,
+        "bf16": torch.bfloat16,
+    }[args.mixed_precision or "no"]
 
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -89,7 +105,7 @@ def main():
         with open(args.bnb_quantization_config_path, "r") as f:
             config_kwargs = json.load(f)
             if "load_in_4bit" in config_kwargs and config_kwargs["load_in_4bit"]:
-                config_kwargs["bnb_4bit_compute_dtype"] = torch.bfloat16
+                config_kwargs["bnb_4bit_compute_dtype"] = weight_dtype
         quantization_config = BitsAndBytesConfig(**config_kwargs)
 
     text_pipe = StableDiffusionXLPipeline.from_pretrained(
@@ -97,7 +113,7 @@ def main():
         vae=None,
         unet=None,
         variant=args.variant,
-        torch_dtype=torch.bfloat16,
+        torch_dtype=weight_dtype,
     )
 
     with open(args.prompts_file, "r") as f:
@@ -158,7 +174,7 @@ def main():
         subfolder="unet",
         variant=args.variant,
         quantization_config=quantization_config,
-        torch_dtype=torch.bfloat16,
+        torch_dtype=weight_dtype,
     )
 
     pipe = StableDiffusionXLPipeline.from_pretrained(
@@ -169,7 +185,7 @@ def main():
         text_encoder_2=None,
         unet=unet,
         variant=args.variant,
-        torch_dtype=torch.bfloat16,
+        torch_dtype=weight_dtype,
     )
     pipe.to("cuda")
     pipe.vae.to("cpu")

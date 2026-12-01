@@ -11,6 +11,7 @@ export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 python benchmark/dreambooth/test_lora_checkpoints_dreambooth_lora_z_image.py \
   --pretrained_model_name_or_path="$MODEL_NAME" \
+  --mixed_precision="bf16" \
   --bnb_quantization_config_path="$BNB_QUANTIZATION_CONFIG_PATH" \
   --prompts_file="$PROMPT_FILE" \
   --special_token="$SPECIAL_TOKEN" \

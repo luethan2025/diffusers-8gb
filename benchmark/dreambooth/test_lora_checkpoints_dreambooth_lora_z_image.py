@@ -26,6 +26,17 @@ def parse_args(input_args=None):
         help="Path to pretrained model or model identifier from huggingface.co/models.",
     )
     parser.add_argument(
+        "--mixed_precision",
+        type=str,
+        default=None,
+        choices=["no", "fp16", "bf16"],
+        help=(
+            "Whether to use mixed precision. Choose between fp16 and bf16 (bfloat16). Bf16 requires PyTorch >="
+            " 1.10.and an Nvidia Ampere GPU.  Default to the value of accelerate config of the current system or the"
+            " flag passed with the `accelerate.launch` command. Use this argument to override the accelerate config."
+        ),
+    )
+    parser.add_argument(
         "--bnb_quantization_config_path",
         type=str,
         default=None,
@@ -80,6 +91,11 @@ def parse_args(input_args=None):
 
 def main():
     args = parse_args()
+    weight_dtype = {
+        "no": torch.float32,
+        "fp16": torch.float16,
+        "bf16": torch.bfloat16,
+    }[args.mixed_precision or "no"]
 
     os.makedirs(args.output_dir, exist_ok=True)
 
@@ -87,14 +103,14 @@ def main():
         with open(args.bnb_quantization_config_path, "r") as f:
             config_kwargs = json.load(f)
             if "load_in_4bit" in config_kwargs and config_kwargs["load_in_4bit"]:
-                config_kwargs["bnb_4bit_compute_dtype"] = torch.bfloat16
+                config_kwargs["bnb_4bit_compute_dtype"] = weight_dtype
         quantization_config = BitsAndBytesConfig(**config_kwargs)
 
     tokenizer = Qwen2Tokenizer.from_pretrained(args.pretrained_model_name_or_path, subfolder="tokenizer")
     text_encoder = Qwen3Model.from_pretrained(
         args.pretrained_model_name_or_path,
         subfolder="text_encoder",
-        torch_dtype=torch.bfloat16,
+        torch_dtype=weight_dtype,
     )
 
     text_pipe = ZImagePipeline.from_pretrained(
@@ -143,7 +159,7 @@ def main():
         args.pretrained_model_name_or_path,
         subfolder="transformer",
         quantization_config=quantization_config,
-        torch_dtype=torch.bfloat16,
+        torch_dtype=weight_dtype,
     )
 
     pipe = ZImagePipeline.from_pretrained(
@@ -151,7 +167,7 @@ def main():
         tokenizer=None,
         text_encoder=None,
         transformer=transformer,
-        torch_dtype=torch.bfloat16,
+        torch_dtype=weight_dtype,
     )
 
     for lora_checkpoint_dir in lora_checkpoint_dirs:
@@ -178,7 +194,7 @@ def main():
 
         for idx, latent in enumerate(tqdm(latents, desc="Transforming latents to images", total=len(latents))):
             latent = (latent / pipe.vae.config.scaling_factor) + pipe.vae.config.shift_factor
-            latent = latent.to(device="cpu", dtype=torch.bfloat16)
+            latent = latent.to(device="cpu", dtype=weight_dtype)
             with torch.inference_mode():
                 image = pipe.vae.decode(latent, return_dict=False)[0]
             image = pipe.image_processor.postprocess(image, output_type="pil")[0]
