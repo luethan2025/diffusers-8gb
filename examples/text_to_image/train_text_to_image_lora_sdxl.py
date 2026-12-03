@@ -16,6 +16,7 @@
 """Fine-tuning script for Stable Diffusion XL for text2image with support for LoRA."""
 
 import argparse
+import json
 import logging
 import math
 import os
@@ -36,7 +37,7 @@ from accelerate.utils import DistributedDataParallelKwargs, DistributedType, Pro
 from datasets import load_dataset
 from huggingface_hub import create_repo, upload_folder
 from packaging import version
-from peft import LoraConfig, set_peft_model_state_dict
+from peft import LoraConfig, prepare_model_for_kbit_training, set_peft_model_state_dict
 from peft.utils import get_peft_model_state_dict
 from torchvision import transforms
 from torchvision.transforms.functional import crop
@@ -46,6 +47,7 @@ from transformers import AutoTokenizer, PretrainedConfig
 import diffusers
 from diffusers import (
     AutoencoderKL,
+    BitsAndBytesConfig,
     DDPMScheduler,
     StableDiffusionXLPipeline,
     UNet2DConditionModel,
@@ -216,10 +218,20 @@ def parse_args(input_args=None):
         type=str,
         default=None,
         help=(
-            "The name of the Dataset (from the HuggingFace hub) to train on (could be your own, possibly private,"
-            " dataset). It can also be a path pointing to a local copy of a dataset in your filesystem,"
-            " or to a folder containing files that 🤗 Datasets can understand."
+            "The name of the Dataset (from the Hugging Face Hub) to train on (could be your own, possibly private,"
+            " dataset)."
         ),
+    )
+    parser.add_argument(
+        "--use_local_dataset",
+        action="store_true",
+        help="Load a local dataset folder with the imagefolder builder. Requires --data_dir.",
+    )
+    parser.add_argument(
+        "--data_dir",
+        type=str,
+        default=None,
+        help="Path to a local imagefolder dataset. Use together with --use_local_dataset.",
     )
     parser.add_argument(
         "--dataset_config_name",
@@ -461,6 +473,12 @@ def parse_args(input_args=None):
             " flag passed with the `accelerate.launch` command. Use this argument to override the accelerate config."
         ),
     )
+    parser.add_argument(
+        "--bnb_quantization_config_path",
+        type=str,
+        default=None,
+        help="Path to a JSON bitsandbytes quantization config used to load the SDXL U-Net in low precision.",
+    )
     parser.add_argument("--local_rank", type=int, default=-1, help="For distributed training: local_rank")
     parser.add_argument(
         "--enable_xformers_memory_efficient_attention", action="store_true", help="Whether or not to use xformers."
@@ -500,8 +518,15 @@ def parse_args(input_args=None):
         args.local_rank = env_local_rank
 
     # Sanity checks
-    if args.dataset_name is None and args.train_data_dir is None:
-        raise ValueError("Need either a dataset name or a training folder.")
+    if args.use_local_dataset:
+        if not args.data_dir:
+            raise ValueError("`--use_local_dataset` requires `--data_dir` to point to a local dataset folder.")
+        if args.dataset_name is not None or args.train_data_dir is not None:
+            raise ValueError("Specify `--use_local_dataset` with `--data_dir` instead of other dataset arguments.")
+    elif args.data_dir is not None:
+        raise ValueError("`--data_dir` requires `--use_local_dataset`.")
+    elif args.dataset_name is None and args.train_data_dir is None:
+        raise ValueError("Need either a dataset name, a training folder, or `--use_local_dataset`.")
 
     return args
 
@@ -565,6 +590,8 @@ def main(args):
         raise ValueError(
             "Mixed precision training with bfloat16 is not supported on MPS. Please use fp16 (recommended) or fp32 instead."
         )
+    if args.bnb_quantization_config_path is not None and not torch.cuda.is_available():
+        raise ValueError("bitsandbytes U-Net quantization requires a CUDA device.")
 
     accelerator_project_config = ProjectConfiguration(project_dir=args.output_dir, logging_dir=logging_dir)
     kwargs = DistributedDataParallelKwargs(find_unused_parameters=True)
@@ -647,9 +674,32 @@ def main(args):
         revision=args.revision,
         variant=args.variant,
     )
+
+    weight_dtype = torch.float32
+    if accelerator.mixed_precision == "fp16":
+        weight_dtype = torch.float16
+    elif accelerator.mixed_precision == "bf16":
+        weight_dtype = torch.bfloat16
+
+    quantization_config = None
+    if args.bnb_quantization_config_path is not None:
+        with open(args.bnb_quantization_config_path, "r") as config_file:
+            config_kwargs = json.load(config_file)
+        if config_kwargs.get("load_in_4bit"):
+            config_kwargs["bnb_4bit_compute_dtype"] = weight_dtype
+        quantization_config = BitsAndBytesConfig(**config_kwargs)
+
     unet = UNet2DConditionModel.from_pretrained(
-        args.pretrained_model_name_or_path, subfolder="unet", revision=args.revision, variant=args.variant
+        args.pretrained_model_name_or_path,
+        subfolder="unet",
+        revision=args.revision,
+        variant=args.variant,
+        quantization_config=quantization_config,
+        torch_dtype=weight_dtype,
+        low_cpu_mem_usage=True,
     )
+    if quantization_config is not None:
+        unet = prepare_model_for_kbit_training(unet, use_gradient_checkpointing=False)
 
     # We only train the additional adapter LoRA layers
     vae.requires_grad_(False)
@@ -659,15 +709,13 @@ def main(args):
 
     # For mixed precision training we cast all non-trainable weights (vae, non-lora text_encoder and non-lora unet) to half-precision
     # as these weights are only used for inference, keeping weights in full precision is not required.
-    weight_dtype = torch.float32
-    if accelerator.mixed_precision == "fp16":
-        weight_dtype = torch.float16
-    elif accelerator.mixed_precision == "bf16":
-        weight_dtype = torch.bfloat16
 
     # Move unet, vae and text_encoder to device and cast to weight_dtype
     # The VAE is in float32 to avoid NaN losses.
-    unet.to(accelerator.device, dtype=weight_dtype)
+    if quantization_config is None:
+        unet.to(accelerator.device, dtype=weight_dtype)
+    else:
+        unet.to(accelerator.device)
 
     if args.pretrained_vae_model_name_or_path is None:
         vae.to(accelerator.device, dtype=torch.float32)
@@ -864,7 +912,13 @@ def main(args):
 
     # In distributed training, the load_dataset function guarantees that only one local process can concurrently
     # download the dataset.
-    if args.dataset_name is not None:
+    if args.use_local_dataset:
+        dataset = load_dataset(
+            "imagefolder",
+            data_dir=args.data_dir,
+            cache_dir=args.cache_dir,
+        )
+    elif args.dataset_name is not None:
         # Downloading and loading a dataset from the hub.
         dataset = load_dataset(
             args.dataset_name, args.dataset_config_name, cache_dir=args.cache_dir, data_dir=args.train_data_dir

@@ -1,4 +1,5 @@
 import argparse
+import json
 import math
 import os
 import random
@@ -13,13 +14,20 @@ from accelerate.logging import get_logger
 from accelerate.utils import ProjectConfiguration, set_seed
 from huggingface_hub import create_repo, upload_folder
 from huggingface_hub.utils import insecure_hashlib
+from peft import prepare_model_for_kbit_training
 from PIL import Image, ImageDraw
 from torch.utils.data import Dataset
 from torchvision import transforms
 from tqdm.auto import tqdm
 from transformers import CLIPTextModel, CLIPTokenizer
 
-from diffusers import AutoencoderKL, DDPMScheduler, StableDiffusionInpaintPipeline, UNet2DConditionModel
+from diffusers import (
+    AutoencoderKL,
+    BitsAndBytesConfig,
+    DDPMScheduler,
+    StableDiffusionInpaintPipeline,
+    UNet2DConditionModel,
+)
 from diffusers.loaders import AttnProcsLayers
 from diffusers.models.attention_processor import LoRAAttnProcessor
 from diffusers.optimization import get_scheduler
@@ -94,8 +102,18 @@ def parse_args():
         "--instance_data_dir",
         type=str,
         default=None,
-        required=True,
         help="A folder containing the training data of instance images.",
+    )
+    parser.add_argument(
+        "--use_local_dataset",
+        action="store_true",
+        help="Load a local dataset folder with the imagefolder builder. Requires --data_dir.",
+    )
+    parser.add_argument(
+        "--data_dir",
+        type=str,
+        default=None,
+        help="Path to a local imagefolder dataset. Use together with --use_local_dataset.",
     )
     parser.add_argument(
         "--class_data_dir",
@@ -242,6 +260,12 @@ def parse_args():
             "and an Nvidia Ampere GPU."
         ),
     )
+    parser.add_argument(
+        "--bnb_quantization_config_path",
+        type=str,
+        default=None,
+        help="Path to a JSON bitsandbytes quantization config used to load the SDXL U-Net in low precision.",
+    )
     parser.add_argument("--local_rank", type=int, default=-1, help="For distributed training: local_rank")
     parser.add_argument(
         "--checkpointing_steps",
@@ -281,8 +305,15 @@ def parse_args():
     if env_local_rank != -1 and env_local_rank != args.local_rank:
         args.local_rank = env_local_rank
 
-    if args.instance_data_dir is None:
-        raise ValueError("You must specify a train data directory.")
+    if args.use_local_dataset:
+        if not args.data_dir:
+            raise ValueError("`--use_local_dataset` requires `--data_dir` to point to a local dataset folder.")
+        if args.instance_data_dir is not None:
+            raise ValueError("Specify either `--use_local_dataset` with `--data_dir` or `--instance_data_dir`.")
+    elif args.data_dir is not None:
+        raise ValueError("`--data_dir` requires `--use_local_dataset`.")
+    elif args.instance_data_dir is None:
+        raise ValueError("You must specify `--instance_data_dir` or `--use_local_dataset`.")
 
     if args.with_prior_preservation:
         if args.class_data_dir is None:
@@ -308,17 +339,31 @@ class DreamBoothDataset(Dataset):
         class_prompt=None,
         size=512,
         center_crop=False,
+        use_local_dataset=False,
+        data_dir=None,
     ):
         self.size = size
         self.center_crop = center_crop
         self.tokenizer = tokenizer
 
-        self.instance_data_root = Path(instance_data_root)
-        if not self.instance_data_root.exists():
-            raise ValueError("Instance images root doesn't exists.")
+        self.instance_dataset = None
+        if use_local_dataset:
+            try:
+                from datasets import load_dataset
+            except ImportError:
+                raise ImportError(
+                    "Loading a local imagefolder dataset requires the datasets library. Install it with "
+                    "`pip install datasets`."
+                )
+            self.instance_dataset = load_dataset("imagefolder", data_dir=data_dir)["train"]
+            self.num_instance_images = len(self.instance_dataset)
+        else:
+            self.instance_data_root = Path(instance_data_root)
+            if not self.instance_data_root.exists():
+                raise ValueError("Instance images root doesn't exists.")
 
-        self.instance_images_path = list(Path(instance_data_root).iterdir())
-        self.num_instance_images = len(self.instance_images_path)
+            self.instance_images_path = list(Path(instance_data_root).iterdir())
+            self.num_instance_images = len(self.instance_images_path)
         self.instance_prompt = instance_prompt
         self._length = self.num_instance_images
 
@@ -351,7 +396,10 @@ class DreamBoothDataset(Dataset):
 
     def __getitem__(self, index):
         example = {}
-        instance_image = Image.open(self.instance_images_path[index % self.num_instance_images])
+        if self.instance_dataset is not None:
+            instance_image = self.instance_dataset[index % self.num_instance_images]["image"]
+        else:
+            instance_image = Image.open(self.instance_images_path[index % self.num_instance_images])
         if not instance_image.mode == "RGB":
             instance_image = instance_image.convert("RGB")
         instance_image = self.image_transforms_resize_and_crop(instance_image)
@@ -491,12 +539,6 @@ def main():
     # Load models and create wrapper for stable diffusion
     text_encoder = CLIPTextModel.from_pretrained(args.pretrained_model_name_or_path, subfolder="text_encoder")
     vae = AutoencoderKL.from_pretrained(args.pretrained_model_name_or_path, subfolder="vae")
-    unet = UNet2DConditionModel.from_pretrained(args.pretrained_model_name_or_path, subfolder="unet")
-
-    # We only train the additional adapter LoRA layers
-    vae.requires_grad_(False)
-    text_encoder.requires_grad_(False)
-    unet.requires_grad_(False)
 
     weight_dtype = torch.float32
     if args.mixed_precision == "fp16":
@@ -504,10 +546,39 @@ def main():
     elif args.mixed_precision == "bf16":
         weight_dtype = torch.bfloat16
 
+    if args.bnb_quantization_config_path is not None and not torch.cuda.is_available():
+        raise ValueError("bitsandbytes U-Net quantization requires a CUDA device.")
+
+    quantization_config = None
+    if args.bnb_quantization_config_path is not None:
+        with open(args.bnb_quantization_config_path, "r") as config_file:
+            config_kwargs = json.load(config_file)
+        if config_kwargs.get("load_in_4bit"):
+            config_kwargs["bnb_4bit_compute_dtype"] = weight_dtype
+        quantization_config = BitsAndBytesConfig(**config_kwargs)
+
+    unet = UNet2DConditionModel.from_pretrained(
+        args.pretrained_model_name_or_path,
+        subfolder="unet",
+        quantization_config=quantization_config,
+        torch_dtype=weight_dtype,
+        low_cpu_mem_usage=True,
+    )
+    if quantization_config is not None:
+        unet = prepare_model_for_kbit_training(unet, use_gradient_checkpointing=False)
+
+    # We only train the additional adapter LoRA layers
+    vae.requires_grad_(False)
+    text_encoder.requires_grad_(False)
+    unet.requires_grad_(False)
+
     # Move text_encode and vae to gpu.
     # For mixed precision training we cast the text_encoder and vae weights to half-precision
     # as these models are only used for inference, keeping weights in full precision is not required.
-    unet.to(accelerator.device, dtype=weight_dtype)
+    if quantization_config is None:
+        unet.to(accelerator.device, dtype=weight_dtype)
+    else:
+        unet.to(accelerator.device)
     vae.to(accelerator.device, dtype=weight_dtype)
     text_encoder.to(accelerator.device, dtype=weight_dtype)
 
@@ -586,6 +657,8 @@ def main():
         tokenizer=tokenizer,
         size=args.resolution,
         center_crop=args.center_crop,
+        use_local_dataset=args.use_local_dataset,
+        data_dir=args.data_dir,
     )
 
     def collate_fn(examples):
@@ -813,7 +886,8 @@ def main():
 
     # Save the lora layers
     if accelerator.is_main_process:
-        unet = unet.to(torch.float32)
+        if quantization_config is None:
+            unet = unet.to(torch.float32)
         unet.save_attn_procs(args.output_dir)
 
         if args.push_to_hub:

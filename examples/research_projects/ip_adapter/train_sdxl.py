@@ -22,8 +22,9 @@ from transformers import (
     CLIPTokenizer,
     CLIPVisionModelWithProjection,
 )
+from peft import prepare_model_for_kbit_training
 
-from diffusers import AutoencoderKL, DDPMScheduler, UNet2DConditionModel
+from diffusers import AutoencoderKL, BitsAndBytesConfig, DDPMScheduler, UNet2DConditionModel
 
 
 if is_torch2_available():
@@ -302,6 +303,12 @@ def parse_args():
         ),
     )
     parser.add_argument(
+        "--bnb_quantization_config_path",
+        type=str,
+        default=None,
+        help="Path to a JSON bitsandbytes quantization config used to load the SDXL U-Net in low precision.",
+    )
+    parser.add_argument(
         "--report_to",
         type=str,
         default="tensorboard",
@@ -332,9 +339,18 @@ def main():
         project_config=accelerator_project_config,
     )
 
+    weight_dtype = torch.float32
+    if accelerator.mixed_precision == "fp16":
+        weight_dtype = torch.float16
+    elif accelerator.mixed_precision == "bf16":
+        weight_dtype = torch.bfloat16
+
     if accelerator.is_main_process:
         if args.output_dir is not None:
             os.makedirs(args.output_dir, exist_ok=True)
+
+    if args.bnb_quantization_config_path is not None and not torch.cuda.is_available():
+        raise ValueError("bitsandbytes U-Net quantization requires a CUDA device.")
 
     # Load scheduler, tokenizer and models.
     noise_scheduler = DDPMScheduler.from_pretrained(args.pretrained_model_name_or_path, subfolder="scheduler")
@@ -345,7 +361,25 @@ def main():
         args.pretrained_model_name_or_path, subfolder="text_encoder_2"
     )
     vae = AutoencoderKL.from_pretrained(args.pretrained_model_name_or_path, subfolder="vae")
-    unet = UNet2DConditionModel.from_pretrained(args.pretrained_model_name_or_path, subfolder="unet")
+
+    quantization_config = None
+    if args.bnb_quantization_config_path is not None:
+        with open(args.bnb_quantization_config_path, "r") as config_file:
+            config_kwargs = json.load(config_file)
+        if config_kwargs.get("load_in_4bit"):
+            config_kwargs["bnb_4bit_compute_dtype"] = weight_dtype
+        quantization_config = BitsAndBytesConfig(**config_kwargs)
+
+    unet = UNet2DConditionModel.from_pretrained(
+        args.pretrained_model_name_or_path,
+        subfolder="unet",
+        quantization_config=quantization_config,
+        torch_dtype=weight_dtype,
+        low_cpu_mem_usage=True,
+    )
+    if quantization_config is not None:
+        unet = prepare_model_for_kbit_training(unet, use_gradient_checkpointing=False)
+
     image_encoder = CLIPVisionModelWithProjection.from_pretrained(args.image_encoder_path)
     # freeze parameters of models to save more memory
     unet.requires_grad_(False)
@@ -391,12 +425,10 @@ def main():
 
     ip_adapter = IPAdapter(unet, image_proj_model, adapter_modules, args.pretrained_ip_adapter_path)
 
-    weight_dtype = torch.float32
-    if accelerator.mixed_precision == "fp16":
-        weight_dtype = torch.float16
-    elif accelerator.mixed_precision == "bf16":
-        weight_dtype = torch.bfloat16
-    # unet.to(accelerator.device, dtype=weight_dtype)
+    if quantization_config is None:
+        unet.to(accelerator.device, dtype=weight_dtype)
+    else:
+        unet.to(accelerator.device)
     vae.to(accelerator.device)  # use fp32
     text_encoder.to(accelerator.device, dtype=weight_dtype)
     text_encoder_2.to(accelerator.device, dtype=weight_dtype)
