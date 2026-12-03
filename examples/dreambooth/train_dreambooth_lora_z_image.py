@@ -210,10 +210,19 @@ def parse_args(input_args=None):
         type=str,
         default=None,
         help=(
-            "The name of the Dataset (from the HuggingFace hub) containing the training data of instance images (could be your own, possibly private,"
-            " dataset). It can also be a path pointing to a local copy of a dataset in your filesystem,"
-            " or to a folder containing files that 🤗 Datasets can understand."
+            "The name of the Dataset (from the Hugging Face Hub) containing the training data of instance images."
         ),
+    )
+    parser.add_argument(
+        "--use_local_dataset",
+        action="store_true",
+        help="Load a local dataset folder with the imagefolder builder. Requires --data_dir.",
+    )
+    parser.add_argument(
+        "--data_dir",
+        type=str,
+        default=None,
+        help="Path to a local imagefolder dataset. Use together with --use_local_dataset.",
     )
     parser.add_argument(
         "--dataset_config_name",
@@ -655,11 +664,17 @@ def parse_args(input_args=None):
     else:
         args = parser.parse_args()
 
-    if args.dataset_name is None and args.instance_data_dir is None:
-        raise ValueError("Specify either `--dataset_name` or `--instance_data_dir`")
-
-    if args.dataset_name is not None and args.instance_data_dir is not None:
-        raise ValueError("Specify only one of `--dataset_name` or `--instance_data_dir`")
+    if args.use_local_dataset:
+        if not args.data_dir:
+            raise ValueError("`--use_local_dataset` requires `--data_dir` to point to a local dataset folder.")
+        if args.dataset_name is not None or args.instance_data_dir is not None:
+            raise ValueError("Specify `--use_local_dataset` with `--data_dir` instead of other dataset arguments.")
+    elif args.data_dir is not None:
+        raise ValueError("`--data_dir` requires `--use_local_dataset`.")
+    elif args.dataset_name is None and args.instance_data_dir is None:
+        raise ValueError("Specify either `--dataset_name`, `--instance_data_dir`, or `--use_local_dataset`.")
+    elif args.dataset_name is not None and args.instance_data_dir is not None:
+        raise ValueError("Specify only one of `--dataset_name` or `--instance_data_dir`.")
     if args.num_samples is not None and args.num_samples <= 0:
         raise ValueError("--num_samples must be greater than zero.")
     if args.do_fp8_training and args.bnb_quantization_config_path:
@@ -720,29 +735,26 @@ class DreamBoothDataset(Dataset):
         self.bucket_divisibility = bucket_divisibility
         self.bucket_base_resolutions = bucket_base_resolutions
 
-        # if --dataset_name is provided or a metadata jsonl file is provided in the local --instance_data directory,
-        # we load the training data using load_dataset
-        if args.dataset_name is not None:
+        # Load Hub datasets and local imagefolder datasets with the datasets library.
+        if args.dataset_name is not None or args.use_local_dataset:
             try:
                 from datasets import load_dataset
             except ImportError:
                 raise ImportError(
                     "You are trying to load your data using the datasets library. If you wish to train using custom "
-                    "captions please install the datasets library: `pip install datasets`."
+                    "captions or a local imagefolder dataset, please install the datasets library: `pip install datasets`."
                 )
-            # Downloading and loading a dataset from the hub.
-            # See more about loading custom images at
-            # https://huggingface.co/docs/datasets/v2.0.0/en/dataset_script
-            if args.instance_prompt is not None:
+            if args.use_local_dataset:
                 dataset = load_dataset(
-                    args.dataset_name,
-                    args.dataset_config_name,
+                    "imagefolder",
+                    data_dir=args.data_dir,
                     cache_dir=args.cache_dir,
                 )
             else:
+                # Download and load a dataset from the Hub.
                 dataset = load_dataset(
-                    "imagefolder",
-                    data_dir=args.dataset_name,
+                    args.dataset_name,
+                    args.dataset_config_name,
                     cache_dir=args.cache_dir,
                 )
             # Preprocessing the datasets.
