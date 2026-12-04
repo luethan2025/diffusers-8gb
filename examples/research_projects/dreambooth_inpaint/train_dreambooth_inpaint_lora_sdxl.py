@@ -177,6 +177,11 @@ def parse_args():
     )
     parser.add_argument("--train_text_encoder", action="store_true", help="Whether to train the text encoder")
     parser.add_argument(
+        "--cache_prompt_embeddings",
+        action="store_true",
+        help="Precompute prompt embeddings and keep them on CPU instead of running the text encoder during training.",
+    )
+    parser.add_argument(
         "--train_batch_size", type=int, default=4, help="Batch size (per device) for the training dataloader."
     )
     parser.add_argument(
@@ -582,6 +587,35 @@ def main():
     vae.to(accelerator.device, dtype=weight_dtype)
     text_encoder.to(accelerator.device, dtype=weight_dtype)
 
+    prompt_embeddings_cache = None
+    if args.cache_prompt_embeddings:
+        if args.instance_prompt is None:
+            raise ValueError("`--cache_prompt_embeddings` requires `--instance_prompt`.")
+
+        prompts = [args.instance_prompt]
+        if args.with_prior_preservation and args.class_prompt not in prompts:
+            prompts.append(args.class_prompt)
+        prompt_ids = [
+            tokenizer(
+                prompt,
+                padding="do_not_pad",
+                truncation=True,
+                max_length=tokenizer.model_max_length,
+            ).input_ids
+            for prompt in prompts
+        ]
+        prompt_ids = tokenizer.pad({"input_ids": prompt_ids}, padding=True, return_tensors="pt").input_ids
+        with torch.no_grad():
+            prompt_hidden_states = text_encoder(prompt_ids.to(accelerator.device))[0]
+        prompt_embeddings_cache = {
+            prompt: prompt_hidden_states[i : i + 1].detach().cpu() for i, prompt in enumerate(prompts)
+        }
+        del prompt_ids, prompt_hidden_states
+        text_encoder.to("cpu")
+        del text_encoder
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+
     if args.enable_xformers_memory_efficient_attention:
         if is_xformers_available():
             unet.enable_xformers_memory_efficient_attention()
@@ -701,6 +735,13 @@ def main():
         masks = torch.stack(masks)
         masked_images = torch.stack(masked_images)
         batch = {"input_ids": input_ids, "pixel_values": pixel_values, "masks": masks, "masked_images": masked_images}
+        if prompt_embeddings_cache is not None:
+            instance_prompt_embeds = prompt_embeddings_cache[args.instance_prompt].expand(len(examples), -1, -1)
+            prompt_embeds = [instance_prompt_embeds]
+            if args.with_prior_preservation:
+                class_prompt_embeds = prompt_embeddings_cache[args.class_prompt].expand(len(examples), -1, -1)
+                prompt_embeds.append(class_prompt_embeds)
+            batch["encoder_hidden_states"] = torch.cat(prompt_embeds, dim=0)
         return batch
 
     train_dataloader = torch.utils.data.DataLoader(
@@ -827,7 +868,9 @@ def main():
                 latent_model_input = torch.cat([noisy_latents, mask, masked_latents], dim=1)
 
                 # Get the text embedding for conditioning
-                encoder_hidden_states = text_encoder(batch["input_ids"])[0]
+                encoder_hidden_states = batch.get("encoder_hidden_states")
+                if encoder_hidden_states is None:
+                    encoder_hidden_states = text_encoder(batch["input_ids"])[0]
 
                 # Predict the noise residual
                 noise_pred = unet(latent_model_input, timesteps, encoder_hidden_states).sample

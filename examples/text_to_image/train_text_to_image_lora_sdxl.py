@@ -330,6 +330,13 @@ def parse_args(input_args=None):
         help="Whether to train the text encoder. If set, the text encoder should be float32 precision.",
     )
     parser.add_argument(
+        "--cache_prompt_embeddings",
+        action="store_true",
+        help=(
+            "Precompute caption embeddings and keep them on CPU instead of running the text encoders during training."
+        ),
+    )
+    parser.add_argument(
         "--train_batch_size", type=int, default=16, help="Batch size (per device) for the training dataloader."
     )
     parser.add_argument("--num_train_epochs", type=int, default=100)
@@ -527,13 +534,10 @@ def parse_args(input_args=None):
         raise ValueError("`--data_dir` requires `--use_local_dataset`.")
     elif args.dataset_name is None and args.train_data_dir is None:
         raise ValueError("Need either a dataset name, a training folder, or `--use_local_dataset`.")
+    if args.cache_prompt_embeddings and args.train_text_encoder:
+        raise ValueError("`--cache_prompt_embeddings` cannot be used when `--train_text_encoder` is enabled.")
 
     return args
-
-
-DATASET_NAME_MAPPING = {
-    "lambdalabs/naruto-blip-captions": ("image", "text"),
-}
 
 
 def tokenize_prompt(tokenizer, prompt):
@@ -784,11 +788,15 @@ def main(args):
             for model in models:
                 if isinstance(unwrap_model(model), type(unwrap_model(unet))):
                     unet_lora_layers_to_save = convert_state_dict_to_diffusers(get_peft_model_state_dict(model))
-                elif isinstance(unwrap_model(model), type(unwrap_model(text_encoder_one))):
+                elif args.train_text_encoder and isinstance(
+                    unwrap_model(model), type(unwrap_model(text_encoder_one))
+                ):
                     text_encoder_one_lora_layers_to_save = convert_state_dict_to_diffusers(
                         get_peft_model_state_dict(model)
                     )
-                elif isinstance(unwrap_model(model), type(unwrap_model(text_encoder_two))):
+                elif args.train_text_encoder and isinstance(
+                    unwrap_model(model), type(unwrap_model(text_encoder_two))
+                ):
                     text_encoder_two_lora_layers_to_save = convert_state_dict_to_diffusers(
                         get_peft_model_state_dict(model)
                     )
@@ -816,9 +824,9 @@ def main(args):
 
             if isinstance(model, type(unwrap_model(unet))):
                 unet_ = model
-            elif isinstance(model, type(unwrap_model(text_encoder_one))):
+            elif args.train_text_encoder and isinstance(model, type(unwrap_model(text_encoder_one))):
                 text_encoder_one_ = model
-            elif isinstance(model, type(unwrap_model(text_encoder_two))):
+            elif args.train_text_encoder and isinstance(model, type(unwrap_model(text_encoder_two))):
                 text_encoder_two_ = model
             else:
                 raise ValueError(f"unexpected save model: {model.__class__}")
@@ -940,9 +948,8 @@ def main(args):
     column_names = dataset["train"].column_names
 
     # 6. Get the column names for input/target.
-    dataset_columns = DATASET_NAME_MAPPING.get(args.dataset_name, None)
     if args.image_column is None:
-        image_column = dataset_columns[0] if dataset_columns is not None else column_names[0]
+        image_column = column_names[0]
     else:
         image_column = args.image_column
         if image_column not in column_names:
@@ -950,7 +957,7 @@ def main(args):
                 f"--image_column' value '{args.image_column}' needs to be one of: {', '.join(column_names)}"
             )
     if args.caption_column is None:
-        caption_column = dataset_columns[1] if dataset_columns is not None else column_names[1]
+        caption_column = column_names[1]
     else:
         caption_column = args.caption_column
         if caption_column not in column_names:
@@ -974,7 +981,7 @@ def main(args):
                 )
         tokens_one = tokenize_prompt(tokenizer_one, captions)
         tokens_two = tokenize_prompt(tokenizer_two, captions)
-        return tokens_one, tokens_two
+        return tokens_one, tokens_two, captions
 
     # Get the specified interpolation method from the args
     interpolation = getattr(transforms.InterpolationMode, args.image_interpolation_mode.upper(), None)
@@ -1020,9 +1027,11 @@ def main(args):
         examples["original_sizes"] = original_sizes
         examples["crop_top_lefts"] = crop_top_lefts
         examples["pixel_values"] = all_images
-        tokens_one, tokens_two = tokenize_captions(examples)
+        tokens_one, tokens_two, captions = tokenize_captions(examples)
         examples["input_ids_one"] = tokens_one
         examples["input_ids_two"] = tokens_two
+        if args.cache_prompt_embeddings:
+            examples["captions"] = captions
         if args.debug_loss:
             fnames = [os.path.basename(image.filename) for image in examples[image_column] if image.filename]
             if fnames:
@@ -1032,8 +1041,51 @@ def main(args):
     with accelerator.main_process_first():
         if args.max_train_samples is not None:
             dataset["train"] = dataset["train"].shuffle(seed=args.seed).select(range(args.max_train_samples))
+        cache_captions = dataset["train"][caption_column] if args.cache_prompt_embeddings else None
         # Set the training transforms
         train_dataset = dataset["train"].with_transform(preprocess_train, output_all_columns=True)
+
+    prompt_embeddings_cache = None
+    if args.cache_prompt_embeddings:
+        unique_captions = []
+        seen_captions = set()
+        for caption in cache_captions:
+            if isinstance(caption, str):
+                captions = [caption]
+            elif isinstance(caption, (list, np.ndarray)):
+                captions = caption
+            else:
+                raise ValueError(
+                    f"Caption column `{caption_column}` should contain either strings or lists of strings."
+                )
+            for caption_text in captions:
+                if caption_text not in seen_captions:
+                    seen_captions.add(caption_text)
+                    unique_captions.append(caption_text)
+
+        prompt_embeddings_cache = {}
+        text_encoders = [text_encoder_one, text_encoder_two]
+        tokenizers = [tokenizer_one, tokenizer_two]
+        for start in tqdm(
+            range(0, len(unique_captions), args.train_batch_size),
+            desc="Caching prompt embeddings",
+            disable=not accelerator.is_local_main_process,
+        ):
+            captions = unique_captions[start : start + args.train_batch_size]
+            with torch.no_grad():
+                prompt_embeds, pooled_prompt_embeds = encode_prompt(text_encoders, tokenizers, captions)
+            for i, caption in enumerate(captions):
+                prompt_embeddings_cache[caption] = (
+                    prompt_embeds[i : i + 1].detach().cpu(),
+                    pooled_prompt_embeds[i : i + 1].detach().cpu(),
+                )
+        if unique_captions:
+            del prompt_embeds, pooled_prompt_embeds
+        text_encoder_one.to("cpu")
+        text_encoder_two.to("cpu")
+        del text_encoder_one, text_encoder_two, text_encoders
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     def collate_fn(examples):
         pixel_values = torch.stack([example["pixel_values"] for example in examples])
@@ -1049,6 +1101,8 @@ def main(args):
             "original_sizes": original_sizes,
             "crop_top_lefts": crop_top_lefts,
         }
+        if args.cache_prompt_embeddings:
+            result["captions"] = [example["captions"] for example in examples]
 
         filenames = [example["filenames"] for example in examples if "filenames" in example]
         if filenames:
@@ -1202,12 +1256,19 @@ def main(args):
 
                 # Predict the noise residual
                 unet_added_conditions = {"time_ids": add_time_ids}
-                prompt_embeds, pooled_prompt_embeds = encode_prompt(
-                    text_encoders=[text_encoder_one, text_encoder_two],
-                    tokenizers=None,
-                    prompt=None,
-                    text_input_ids_list=[batch["input_ids_one"], batch["input_ids_two"]],
-                )
+                if prompt_embeddings_cache is None:
+                    prompt_embeds, pooled_prompt_embeds = encode_prompt(
+                        text_encoders=[text_encoder_one, text_encoder_two],
+                        tokenizers=None,
+                        prompt=None,
+                        text_input_ids_list=[batch["input_ids_one"], batch["input_ids_two"]],
+                    )
+                else:
+                    cached_embeddings = [prompt_embeddings_cache[caption] for caption in batch["captions"]]
+                    prompt_embeds = torch.cat([embeds[0] for embeds in cached_embeddings]).to(accelerator.device)
+                    pooled_prompt_embeds = torch.cat([embeds[1] for embeds in cached_embeddings]).to(
+                        accelerator.device
+                    )
                 unet_added_conditions.update({"text_embeds": pooled_prompt_embeds})
                 model_pred = unet(
                     noisy_model_input,
@@ -1305,15 +1366,22 @@ def main(args):
         if accelerator.is_main_process:
             if args.validation_prompt is not None and epoch % args.validation_epochs == 0:
                 # create pipeline
+                pipeline_kwargs = {
+                    "vae": vae,
+                    "unet": unwrap_model(unet),
+                    "revision": args.revision,
+                    "variant": args.variant,
+                    "torch_dtype": weight_dtype,
+                }
+                if not args.cache_prompt_embeddings:
+                    pipeline_kwargs.update(
+                        {
+                            "text_encoder": unwrap_model(text_encoder_one),
+                            "text_encoder_2": unwrap_model(text_encoder_two),
+                        }
+                    )
                 pipeline = StableDiffusionXLPipeline.from_pretrained(
-                    args.pretrained_model_name_or_path,
-                    vae=vae,
-                    text_encoder=unwrap_model(text_encoder_one),
-                    text_encoder_2=unwrap_model(text_encoder_two),
-                    unet=unwrap_model(unet),
-                    revision=args.revision,
-                    variant=args.variant,
-                    torch_dtype=weight_dtype,
+                    args.pretrained_model_name_or_path, **pipeline_kwargs
                 )
 
                 images = log_validation(pipeline, args, accelerator, epoch)
@@ -1345,8 +1413,9 @@ def main(args):
         )
 
         del unet
-        del text_encoder_one
-        del text_encoder_two
+        if not args.cache_prompt_embeddings:
+            del text_encoder_one
+            del text_encoder_two
         del text_encoder_lora_layers
         del text_encoder_2_lora_layers
         torch.cuda.empty_cache()
