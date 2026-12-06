@@ -50,12 +50,21 @@ accelerate launch train_multi_subject_dreambooth_inpaint.py \
   --report_to_wandb
 ```
 
-### 2.3. Fine-tune text encoder with the UNet.
+### 2.3. Memory-saving options
 
-The script also allows to fine-tune the `text_encoder` along with the `unet`. It's been observed experimentally that fine-tuning `text_encoder` gives much better results especially on faces.
-Pass the `--train_text_encoder` argument to the script to enable training `text_encoder`.
+Unless `--train_text_encoder` is enabled, prompt embeddings are cached before training and the text encoder is
+released from GPU memory. You can further reduce memory usage with `--gradient_checkpointing`, `--use_8bit_adam`,
+`--enable_xformers_memory_efficient_attention`, and `--set_grads_to_none`. The 8-bit optimizer requires bitsandbytes;
+xformers must be installed to use memory-efficient attention.
 
-___Note: Training text encoder requires more memory, with this option the training won't fit on 16GB GPU. It needs at least 24GB VRAM.___
+The U-Net and optional text encoder are trained with LoRA adapters. Set adapter size with `--rank`, `--lora_alpha`,
+and `--lora_dropout`. To quantize the frozen U-Net base weights, pass `--bnb_quantization_config_path` with a
+bitsandbytes JSON config; this requires bitsandbytes and CUDA. Install `peft` to enable LoRA training.
+
+### 2.4. Fine-tune text encoder with the UNet.
+
+The script can also train LoRA adapters in the `text_encoder` along with the U-Net adapters. Pass `--train_text_encoder`
+to enable text-encoder adapter training. This requires additional GPU memory.
 
 ```bash
 accelerate launch train_multi_subject_dreambooth_inpaint.py \
@@ -69,6 +78,22 @@ accelerate launch train_multi_subject_dreambooth_inpaint.py \
   --max_train_steps=500 \
   --report_to_wandb \
   --train_text_encoder
+```
+
+### 2.5. Inference with the saved adapter
+
+Load the base inpainting model, then attach the LoRA weights written to `OUTPUT_DIR`:
+
+```python
+from diffusers import StableDiffusionInpaintPipeline
+import torch
+
+model_id = "stable-diffusion-v1-5/stable-diffusion-inpainting"
+adapter_path = "path-to-save-model"
+pipe = StableDiffusionInpaintPipeline.from_pretrained(
+    model_id, torch_dtype=torch.float16
+).to("cuda")
+pipe.load_lora_weights(adapter_path)
 ```
 
 ## 3. Results
