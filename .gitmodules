@@ -1,12 +1,12 @@
 [submodule "Real-ESRGAN"]
-	path = inference/super_resolution/Real-ESRGAN
+	path = hub/third_party/super_resolution/Real-ESRGAN
 	url = https://github.com/luethan2025/Real-ESRGAN.git
 [submodule "diffusers"]
 	path = diffusers
 	url = https://github.com/luethan2025/diffusers.git
-[submodule "inference/synthetic_data/InstantID"]
-	path = inference/identity_preservation/InstantID
+[submodule "hub/third_party/identity_preservation/InstantID"]
+	path = hub/third_party/identity_preservation/InstantID
 	url = https://github.com/luethan2025/InstantID.git
-[submodule "inference/pose_estimation/controlnet_aux"]
-	path = inference/pose_estimation/controlnet_aux
+[submodule "hub/third_party/pose_estimation/controlnet_aux"]
+	path = hub/third_party/pose_estimation/controlnet_aux
 	url = https://github.com/luethan2025/controlnet_aux
