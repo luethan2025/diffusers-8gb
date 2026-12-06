@@ -141,8 +141,10 @@ Once you have trained a model using above command, the inference can be done sim
 from diffusers import StableDiffusionPipeline
 import torch
 
-model_id = "path-to-your-trained-model"
-pipe = StableDiffusionPipeline.from_pretrained(model_id, dtype=torch.float16).to("cuda")
+model_id = "CompVis/stable-diffusion-v1-4"
+lora_path = "path-to-your-trained-model"
+pipe = StableDiffusionPipeline.from_pretrained(model_id, torch_dtype=torch.float16).to("cuda")
+pipe.load_lora_weights(lora_path)
 
 prompt = "A photo of a t@y person petting an sks dog"
 image = pipe(prompt, num_inference_steps=200, guidance_scale=7.5).images[0]
@@ -152,7 +154,8 @@ image.save("person-petting-dog.png")
 
 ### Inference from a training checkpoint
 
-You can also perform inference from one of the checkpoints saved during the training process, if you used the `--checkpointing_steps` argument. Please, refer to [the documentation](https://huggingface.co/docs/diffusers/main/en/training/dreambooth#performing-inference-using-a-saved-checkpoint) to see how to do it.
+If you used `--checkpointing_steps`, a checkpoint directory also contains the LoRA adapter weights. Load them into the
+base pipeline with `pipe.load_lora_weights("path-to-checkpoint")`.
 
 ## Additional Dreambooth documentation
 Because the `train_multi_subject_dreambooth.py` script here was forked from an original version of `train_dreambooth.py` in the `examples/dreambooth` folder, I've included the original applicable training documentation for single subject examples below.
@@ -246,6 +249,18 @@ accelerate launch train_dreambooth.py \
   --num_class_images=200 \
   --max_train_steps=800
 ```
+
+### Memory options for multi-subject training
+
+When `--train_text_encoder` is not set, `train_multi_subject_dreambooth.py` caches the fixed instance and class prompt
+embeddings and releases the text encoder from GPU memory. For additional savings, use `--gradient_checkpointing`,
+`--use_8bit_adam`, `--enable_xformers_memory_efficient_attention`, and `--set_grads_to_none` as supported by your
+environment. `--use_8bit_adam` requires bitsandbytes.
+
+Both the U-Net and optional text encoder are trained with LoRA adapters. Configure the adapter with `--rank`,
+`--lora_alpha`, and `--lora_dropout`. To quantize the frozen U-Net base weights, pass
+`--bnb_quantization_config_path` with a bitsandbytes JSON configuration, as in the SDXL LoRA example. This option
+requires bitsandbytes and CUDA; `--use_8bit_adam` is a separate optional optimizer setting.
 
 ### Training on a 8 GB GPU:
 

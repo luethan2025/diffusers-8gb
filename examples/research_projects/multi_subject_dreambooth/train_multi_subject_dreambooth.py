@@ -10,7 +10,6 @@ from os.path import basename, join
 from pathlib import Path
 from typing import List
 
-import datasets
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -19,8 +18,17 @@ import transformers
 from accelerate import Accelerator
 from accelerate.logging import get_logger
 from accelerate.utils import ProjectConfiguration, set_seed
+from diffusers.loaders import StableDiffusionLoraLoaderMixin
+from diffusers.optimization import get_scheduler
+from diffusers.training_utils import (
+    _set_state_dict_into_text_encoder,
+    cast_training_params,
+)
+from diffusers.utils.import_utils import is_xformers_available
 from huggingface_hub import create_repo, upload_folder
 from huggingface_hub.utils import insecure_hashlib
+from peft import LoraConfig, prepare_model_for_kbit_training, set_peft_model_state_dict
+from peft.utils import get_peft_model_state_dict
 from PIL import Image
 from torch import dtype
 from torch.nn import Module
@@ -29,18 +37,23 @@ from torchvision import transforms
 from tqdm.auto import tqdm
 from transformers import AutoTokenizer, PretrainedConfig
 
+import datasets
 import diffusers
 from diffusers import (
     AutoencoderKL,
+    BitsAndBytesConfig,
     DDPMScheduler,
     DiffusionPipeline,
     DPMSolverMultistepScheduler,
+    StableDiffusionPipeline,
     UNet2DConditionModel,
 )
-from diffusers.optimization import get_scheduler
-from diffusers.utils import check_min_version, is_wandb_available
-from diffusers.utils.import_utils import is_xformers_available
-
+from diffusers.utils import (
+    check_min_version,
+    convert_state_dict_to_diffusers,
+    convert_unet_state_dict_to_peft,
+    is_wandb_available,
+)
 
 if is_wandb_available():
     import wandb
@@ -169,11 +182,30 @@ def import_model_class_from_model_name_or_path(pretrained_model_name_or_path: st
 
         return CLIPTextModel
     elif model_class == "RobertaSeriesModelWithTransformation":
-        from diffusers.pipelines.alt_diffusion.modeling_roberta_series import RobertaSeriesModelWithTransformation
+        from diffusers.pipelines.alt_diffusion.modeling_roberta_series import (
+            RobertaSeriesModelWithTransformation,
+        )
 
         return RobertaSeriesModelWithTransformation
     else:
         raise ValueError(f"{model_class} is not supported.")
+
+
+def cache_prompt_embeddings(prompts, tokenizer, text_encoder, device):
+    prompt_embeddings = {}
+    for prompt in prompts:
+        input_ids = tokenizer(
+            prompt,
+            truncation=True,
+            padding="max_length",
+            max_length=tokenizer.model_max_length,
+            return_tensors="pt",
+        ).input_ids
+        key = tuple(input_ids[0].tolist())
+        if key not in prompt_embeddings:
+            with torch.no_grad():
+                prompt_embeddings[key] = text_encoder(input_ids.to(device))[0][0].detach().cpu()
+    return prompt_embeddings
 
 
 def parse_args(input_args=None):
@@ -266,7 +298,9 @@ def parse_args(input_args=None):
             " cropped. The images will be resized to the resolution first before cropping."
         ),
     )
-    parser.add_argument("--train_text_encoder", action="store_true", help="Whether to train the text encoder")
+    parser.add_argument(
+        "--train_text_encoder", action="store_true", help="Whether to train LoRA adapters in the text encoder."
+    )
     parser.add_argument(
         "--train_batch_size", type=int, default=4, help="Batch size (per device) for the training dataloader."
     )
@@ -353,6 +387,15 @@ def parse_args(input_args=None):
     parser.add_argument("--lr_power", type=float, default=1.0, help="Power factor of the polynomial scheduler.")
     parser.add_argument(
         "--use_8bit_adam", action="store_true", help="Whether or not to use 8-bit Adam from bitsandbytes."
+    )
+    parser.add_argument("--rank", type=int, default=4, help="The rank of the LoRA update matrices.")
+    parser.add_argument("--lora_alpha", type=int, default=4, help="The alpha scaling value for LoRA.")
+    parser.add_argument("--lora_dropout", type=float, default=0.0, help="The dropout probability for LoRA layers.")
+    parser.add_argument(
+        "--bnb_quantization_config_path",
+        type=str,
+        default=None,
+        help="Path to a JSON bitsandbytes quantization config used to load the frozen U-Net in low precision.",
     )
     parser.add_argument("--adam_beta1", type=float, default=0.9, help="The beta1 parameter for the Adam optimizer.")
     parser.add_argument("--adam_beta2", type=float, default=0.999, help="The beta2 parameter for the Adam optimizer.")
@@ -897,13 +940,85 @@ def main(args):
         args.pretrained_model_name_or_path, subfolder="text_encoder", revision=args.revision
     )
     vae = AutoencoderKL.from_pretrained(args.pretrained_model_name_or_path, subfolder="vae", revision=args.revision)
+
+    weight_dtype = torch.float32
+    if accelerator.mixed_precision == "fp16":
+        weight_dtype = torch.float16
+    elif accelerator.mixed_precision == "bf16":
+        weight_dtype = torch.bfloat16
+
+    quantization_config = None
+    if args.bnb_quantization_config_path is not None:
+        if not torch.cuda.is_available():
+            raise ValueError("bitsandbytes U-Net quantization requires a CUDA device.")
+        with open(args.bnb_quantization_config_path, "r") as config_file:
+            config_kwargs = json.load(config_file)
+        if config_kwargs.get("load_in_4bit"):
+            config_kwargs["bnb_4bit_compute_dtype"] = weight_dtype
+        quantization_config = BitsAndBytesConfig(**config_kwargs)
+
     unet = UNet2DConditionModel.from_pretrained(
-        args.pretrained_model_name_or_path, subfolder="unet", revision=args.revision
+        args.pretrained_model_name_or_path,
+        subfolder="unet",
+        revision=args.revision,
+        quantization_config=quantization_config,
+        torch_dtype=weight_dtype,
+        low_cpu_mem_usage=True,
     )
 
     vae.requires_grad_(False)
-    if not args.train_text_encoder:
-        text_encoder.requires_grad_(False)
+    unet.requires_grad_(False)
+    text_encoder.requires_grad_(False)
+    if quantization_config is not None:
+        unet = prepare_model_for_kbit_training(unet, use_gradient_checkpointing=False)
+        unet.to(accelerator.device)
+
+    unet.add_adapter(
+        LoraConfig(
+            r=args.rank,
+            lora_alpha=args.lora_alpha,
+            lora_dropout=args.lora_dropout,
+            init_lora_weights="gaussian",
+            target_modules=["to_k", "to_q", "to_v", "to_out.0"],
+        )
+    )
+    if args.train_text_encoder:
+        text_encoder_lora_targets = {
+            name.rsplit(".", 1)[-1]
+            for name, module in text_encoder.named_modules()
+            if isinstance(module, torch.nn.Linear)
+            and name.rsplit(".", 1)[-1]
+            in {
+                "q_proj",
+                "k_proj",
+                "v_proj",
+                "out_proj",
+                "q_lin",
+                "k_lin",
+                "v_lin",
+                "out_lin",
+                "query",
+                "key",
+                "value",
+            }
+        }
+        if not text_encoder_lora_targets:
+            raise ValueError("No supported attention projection layers were found in the text encoder for LoRA.")
+        text_encoder.add_adapter(
+            LoraConfig(
+                r=args.rank,
+                lora_alpha=args.lora_alpha,
+                lora_dropout=args.lora_dropout,
+                init_lora_weights="gaussian",
+                target_modules=sorted(text_encoder_lora_targets),
+            )
+        )
+
+    if accelerator.mixed_precision == "fp16":
+        models_to_cast = [unet]
+        if args.train_text_encoder:
+            models_to_cast.append(text_encoder)
+        cast_training_params(models_to_cast, dtype=torch.float32)
 
     if args.enable_xformers_memory_efficient_attention:
         if is_xformers_available():
@@ -915,6 +1030,63 @@ def main(args):
         unet.enable_gradient_checkpointing()
         if args.train_text_encoder:
             text_encoder.gradient_checkpointing_enable()
+
+    def unwrap_model(model):
+        return accelerator.unwrap_model(model)
+
+    def save_model_hook(models, weights, output_dir):
+        if not accelerator.is_main_process:
+            return
+
+        unet_lora_layers = None
+        text_encoder_lora_layers = None
+        for model in models:
+            if isinstance(model, type(unwrap_model(unet))):
+                unet_lora_layers = convert_state_dict_to_diffusers(get_peft_model_state_dict(model))
+            elif args.train_text_encoder and isinstance(model, type(unwrap_model(text_encoder))):
+                text_encoder_lora_layers = convert_state_dict_to_diffusers(get_peft_model_state_dict(model))
+            else:
+                raise ValueError(f"Unexpected model in save hook: {model.__class__}")
+            weights.pop()
+
+        StableDiffusionPipeline.save_lora_weights(
+            save_directory=output_dir,
+            unet_lora_layers=unet_lora_layers,
+            text_encoder_lora_layers=text_encoder_lora_layers,
+        )
+
+    def load_model_hook(models, input_dir):
+        unet_model = None
+        text_encoder_model = None
+        while models:
+            model = models.pop()
+            if isinstance(model, type(unwrap_model(unet))):
+                unet_model = model
+            elif args.train_text_encoder and isinstance(model, type(unwrap_model(text_encoder))):
+                text_encoder_model = model
+            else:
+                raise ValueError(f"Unexpected model in load hook: {model.__class__}")
+
+        lora_state_dict, _ = StableDiffusionLoraLoaderMixin.lora_state_dict(input_dir)
+        unet_state_dict = {
+            key[len("unet.") :]: value for key, value in lora_state_dict.items() if key.startswith("unet.")
+        }
+        unet_state_dict = convert_unet_state_dict_to_peft(unet_state_dict)
+        incompatible_keys = set_peft_model_state_dict(unet_model, unet_state_dict, adapter_name="default")
+        if incompatible_keys is not None and incompatible_keys.unexpected_keys:
+            logger.warning(f"Unexpected U-Net adapter keys while resuming: {incompatible_keys.unexpected_keys}")
+        if args.train_text_encoder:
+            _set_state_dict_into_text_encoder(
+                lora_state_dict, prefix="text_encoder.", text_encoder=text_encoder_model
+            )
+        if args.mixed_precision == "fp16":
+            models_to_cast = [unet_model]
+            if args.train_text_encoder:
+                models_to_cast.append(text_encoder_model)
+            cast_training_params(models_to_cast, dtype=torch.float32)
+
+    accelerator.register_save_state_pre_hook(save_model_hook)
+    accelerator.register_load_state_pre_hook(load_model_hook)
 
     # Enable TF32 for faster training on Ampere GPUs,
     # cf https://pytorch.org/docs/stable/notes/cuda.html#tensorfloat-32-tf32-on-ampere-devices
@@ -940,9 +1112,13 @@ def main(args):
         optimizer_class = torch.optim.AdamW
 
     # Optimizer creation
-    params_to_optimize = (
-        itertools.chain(unet.parameters(), text_encoder.parameters()) if args.train_text_encoder else unet.parameters()
-    )
+    params_to_optimize = [
+        parameter
+        for parameter in itertools.chain(
+            unet.parameters(), text_encoder.parameters() if args.train_text_encoder else ()
+        )
+        if parameter.requires_grad
+    ]
     optimizer = optimizer_class(
         params_to_optimize,
         lr=args.learning_rate,
@@ -996,18 +1172,16 @@ def main(args):
             unet, optimizer, train_dataloader, lr_scheduler
         )
 
-    # For mixed precision training we cast the text_encoder and vae weights to half-precision
-    # as these models are only used for inference, keeping weights in full precision is not required.
-    weight_dtype = torch.float32
-    if accelerator.mixed_precision == "fp16":
-        weight_dtype = torch.float16
-    elif accelerator.mixed_precision == "bf16":
-        weight_dtype = torch.bfloat16
-
     # Move vae and text_encoder to device and cast to weight_dtype
     vae.to(accelerator.device, dtype=weight_dtype)
     if not args.train_text_encoder:
         text_encoder.to(accelerator.device, dtype=weight_dtype)
+        prompts = instance_prompt + (class_prompt if args.with_prior_preservation else [])
+        prompt_embeddings_cache = cache_prompt_embeddings(prompts, tokenizer, text_encoder, accelerator.device)
+        text_encoder.to("cpu")
+        del text_encoder
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
 
     # We need to recalculate our total training steps as the size of the training dataloader may have changed.
     num_update_steps_per_epoch = math.ceil(len(train_dataloader) / args.gradient_accumulation_steps)
@@ -1094,7 +1268,12 @@ def main(args):
                 noisy_latents = noise_scheduler.add_noise(latents, noise, time_steps)
 
                 # Get the text embedding for conditioning
-                encoder_hidden_states = text_encoder(batch["input_ids"])[0]
+                if args.train_text_encoder:
+                    encoder_hidden_states = text_encoder(batch["input_ids"])[0]
+                else:
+                    encoder_hidden_states = torch.stack(
+                        [prompt_embeddings_cache[tuple(input_ids.tolist())] for input_ids in batch["input_ids"]]
+                    ).to(accelerator.device)
 
                 # Predict the noise residual
                 model_pred = unet(noisy_latents, time_steps, encoder_hidden_states).sample
@@ -1125,12 +1304,7 @@ def main(args):
 
                 accelerator.backward(loss)
                 if accelerator.sync_gradients:
-                    params_to_clip = (
-                        itertools.chain(unet.parameters(), text_encoder.parameters())
-                        if args.train_text_encoder
-                        else unet.parameters()
-                    )
-                    accelerator.clip_grad_norm_(params_to_clip, args.max_grad_norm)
+                    accelerator.clip_grad_norm_(params_to_optimize, args.max_grad_norm)
                 optimizer.step()
                 lr_scheduler.step()
                 optimizer.zero_grad(set_to_none=args.set_grads_to_none)
@@ -1152,7 +1326,13 @@ def main(args):
                         and global_step % args.validation_steps == 0
                     ):
                         images_set = generate_validation_images(
-                            text_encoder, tokenizer, unet, vae, args, accelerator, weight_dtype
+                            text_encoder if args.train_text_encoder else None,
+                            tokenizer,
+                            unet,
+                            vae,
+                            args,
+                            accelerator,
+                            weight_dtype,
                         )
                         for images, validation_prompt in zip(images_set, args.validation_prompt):
                             if len(images) > 0:
@@ -1171,13 +1351,19 @@ def main(args):
     # Create the pipeline using the trained modules and save it.
     accelerator.wait_for_everyone()
     if accelerator.is_main_process:
-        pipeline = DiffusionPipeline.from_pretrained(
-            args.pretrained_model_name_or_path,
-            unet=accelerator.unwrap_model(unet),
-            text_encoder=accelerator.unwrap_model(text_encoder),
-            revision=args.revision,
+        unet_lora_layers = convert_state_dict_to_diffusers(
+            get_peft_model_state_dict(accelerator.unwrap_model(unet))
         )
-        pipeline.save_pretrained(args.output_dir)
+        text_encoder_lora_layers = None
+        if args.train_text_encoder:
+            text_encoder_lora_layers = convert_state_dict_to_diffusers(
+                get_peft_model_state_dict(accelerator.unwrap_model(text_encoder))
+            )
+        StableDiffusionPipeline.save_lora_weights(
+            save_directory=args.output_dir,
+            unet_lora_layers=unet_lora_layers,
+            text_encoder_lora_layers=text_encoder_lora_layers,
+        )
 
         if args.push_to_hub:
             upload_folder(
