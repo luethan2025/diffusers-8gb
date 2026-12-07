@@ -183,6 +183,20 @@ The above command will also run inference as fine-tuning progresses and log the 
 
 * SDXL's VAE is known to suffer from numerical instability issues. This is why we also expose a CLI argument namely `--pretrained_vae_model_name_or_path` that lets you specify the location of a better VAE (such as [this one](https://huggingface.co/madebyollin/sdxl-vae-fp16-fix)).
 
+### Memory-saving options for LoRA training
+
+The `train_text_to_image_lora_sdxl.py` script supports the following optional memory optimizations:
+
+* `--gradient_checkpointing` reduces activation memory at the cost of a slower backward pass.
+* `--enable_xformers_memory_efficient_attention` uses xformers attention kernels.
+* `--use_8bit_adam` reduces AdamW optimizer-state memory; it requires bitsandbytes.
+* `--cache_prompt_embeddings` precomputes caption embeddings, keeps them on CPU, and releases the text encoders from
+  GPU memory. It cannot be combined with `--train_text_encoder`.
+* `--bnb_quantization_config_path=path/to/config.json` loads the frozen U-Net with bitsandbytes quantization. It
+  requires bitsandbytes and CUDA.
+
+The script does not expose the DreamBooth SDXL `--cache_latents` or `--offload` options.
+
 
 ### Using DeepSpeed
 Using DeepSpeed one can reduce the consumption of GPU memory, enabling the training of models on GPUs with smaller memory sizes. DeepSpeed is capable of offloading model parameters to the machine's memory, or it can distribute parameters, gradients, and optimizer states across multiple GPUs. This allows for the training of larger models under the same hardware configuration.

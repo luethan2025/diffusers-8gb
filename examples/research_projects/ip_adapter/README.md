@@ -48,14 +48,14 @@ Certainly! Below is the documentation in pure Markdown format:
 ### Accelerate Launch Command Documentation
 
 #### Description:
-The Accelerate launch command is used to train a model using multiple GPUs and mixed precision training. It launches the training script `tutorial_train_ip-adapter.py` with specified parameters and configurations.
+The Accelerate launch command trains the SDXL IP-Adapter with `train_sdxl.py`.
 
 #### Usage Example:
 
 ```
 accelerate launch --mixed_precision "fp16" \
-tutorial_train_ip-adapter.py \
---pretrained_model_name_or_path="stable-diffusion-v1-5/stable-diffusion-v1-5/" \
+train_sdxl.py \
+--pretrained_model_name_or_path="stabilityai/stable-diffusion-xl-base-1.0" \
 --image_encoder_path="{image_encoder_path}" \
 --data_json_file="{data.json}" \
 --data_root_path="{image_path}" \
@@ -72,8 +72,8 @@ tutorial_train_ip-adapter.py \
 ### Multi-GPU Script:
 ```
 accelerate launch --num_processes 8 --multi_gpu --mixed_precision "fp16" \
-  tutorial_train_ip-adapter.py \
-  --pretrained_model_name_or_path="stable-diffusion-v1-5/stable-diffusion-v1-5/" \
+  train_sdxl.py \
+  --pretrained_model_name_or_path="stabilityai/stable-diffusion-xl-base-1.0" \
   --image_encoder_path="{image_encoder_path}" \
   --data_json_file="{data.json}" \
   --data_root_path="{image_path}" \
@@ -91,7 +91,7 @@ accelerate launch --num_processes 8 --multi_gpu --mixed_precision "fp16" \
 - `--num_processes`: Number of processes to launch for distributed training (in this example, 8 processes).
 - `--multi_gpu`: Flag indicating the usage of multiple GPUs for training.
 - `--mixed_precision "fp16"`: Enables mixed precision training with 16-bit floating-point precision.
-- `tutorial_train_ip-adapter.py`: Name of the training script to be executed.
+- `train_sdxl.py`: SDXL IP-Adapter training script.
 - `--pretrained_model_name_or_path`: Path or identifier for a pretrained model.
 - `--image_encoder_path`: Path to the CLIP image encoder.
 - `--data_json_file`: Path to the training data in JSON format.
@@ -103,6 +103,33 @@ accelerate launch --num_processes 8 --multi_gpu --mixed_precision "fp16" \
 - `--weight_decay`: Weight decay for regularization (0.01 in this example).
 - `--output_dir`: Directory to save model checkpoints and predictions.
 - `--save_steps`: Frequency of saving checkpoints during training (10000 in this example).
+
+### Reducing U-Net memory use
+
+The SDXL trainer freezes the base U-Net and trains the IP-Adapter modules. To reduce the memory used by the frozen
+U-Net, pass `--bnb_quantization_config_path` with a JSON bitsandbytes configuration:
+
+```bash
+accelerate launch train_sdxl.py \
+  --pretrained_model_name_or_path="stabilityai/stable-diffusion-xl-base-1.0" \
+  --image_encoder_path="{image_encoder_path}" \
+  --data_json_file="{data.json}" \
+  --data_root_path="{image_path}" \
+  --output_dir="{output_dir}" \
+  --bnb_quantization_config_path="bnb_config.json"
+```
+
+For example, `bnb_config.json` can contain:
+
+```json
+{
+  "load_in_4bit": true,
+  "bnb_4bit_quant_type": "nf4",
+  "bnb_4bit_use_double_quant": true
+}
+```
+
+This option requires CUDA and bitsandbytes. The training script does not expose the DreamBooth options for gradient checkpointing, latent caching, or CPU offload.
 
 ### Inference
 

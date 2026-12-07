@@ -122,6 +122,27 @@ bitsandbytes>=0.40.0
 xformers>=0.0.20
 ```
 
+### Additional memory-saving options
+
+When the text encoders are frozen (the default), the script precomputes prompt embeddings and releases both text
+encoders from GPU memory automatically. For further VRAM savings:
+
+* `--cache_latents` precomputes VAE posterior statistics and keeps them on CPU, avoiding VAE encoding during training.
+* `--offload` moves the VAE and frozen text encoders to CPU between uses. This can reduce peak VRAM, at the cost of
+  slower transfers, and cannot be combined with `--train_text_encoder`.
+* `--bnb_quantization_config_path=path/to/config.json` loads the frozen U-Net using a bitsandbytes quantization
+  configuration. This requires CUDA and bitsandbytes. It cannot be combined with `--do_fp8_training`.
+
+The JSON file should contain `BitsAndBytesConfig` options, for example:
+
+```json
+{
+  "load_in_4bit": true,
+  "bnb_4bit_quant_type": "nf4",
+  "bnb_4bit_use_double_quant": true
+}
+```
+
 ### Inference
 
 Once training is done, we can perform inference like so:

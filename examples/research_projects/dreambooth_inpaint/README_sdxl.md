@@ -80,35 +80,15 @@ accelerate launch train_dreambooth_inpaint_lora_sdxl.py \
   --max_train_steps=800
 ```
 
-### Fine-tune text encoder with the UNet.
+### Additional memory-saving options
 
-The script also allows to fine-tune the `text_encoder` along with the `unet`. It's been observed experimentally that fine-tuning `text_encoder` gives much better results especially on faces.
-Pass the `--train_text_encoder` argument to the script to enable training `text_encoder`.
+* `--cache_prompt_embeddings` precomputes the fixed instance prompt (and class prompt when prior preservation is
+  enabled), keeps the embeddings on CPU, and releases the text encoder from GPU memory. It requires
+  `--instance_prompt`.
+* `--bnb_quantization_config_path=path/to/config.json` loads the frozen U-Net with a bitsandbytes quantization
+  configuration. This requires CUDA and bitsandbytes.
+* `--enable_xformers_memory_efficient_attention` enables xformers memory-efficient attention when xformers is
+  installed.
 
-___Note: Training text encoder requires more memory, with this option the training won't fit on 16GB GPU. It needs at least 24GB VRAM.___
-
-```bash
-export MODEL_NAME="stable-diffusion-v1-5/stable-diffusion-inpainting"
-export INSTANCE_DIR="path-to-instance-images"
-export CLASS_DIR="path-to-class-images"
-export OUTPUT_DIR="path-to-save-model"
-
-accelerate launch train_dreambooth_inpaint_lora_sdxl.py \
-  --pretrained_model_name_or_path=$MODEL_NAME  \
-  --train_text_encoder \
-  --instance_data_dir=$INSTANCE_DIR \
-  --class_data_dir=$CLASS_DIR \
-  --output_dir=$OUTPUT_DIR \
-  --with_prior_preservation --prior_loss_weight=1.0 \
-  --instance_prompt="a photo of sks dog" \
-  --class_prompt="a photo of dog" \
-  --resolution=512 \
-  --train_batch_size=1 \
-  --use_8bit_adam \
-  --gradient_checkpointing \
-  --learning_rate=2e-6 \
-  --lr_scheduler="constant" \
-  --lr_warmup_steps=0 \
-  --num_class_images=200 \
-  --max_train_steps=800
-```
+The script currently keeps the text encoder frozen; `--train_text_encoder` is parsed but does not enable text-encoder
+training.
