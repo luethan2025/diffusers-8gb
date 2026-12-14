@@ -10,3 +10,6 @@
 [submodule "hub/third_party/pose_estimation/controlnet_aux"]
 	path = hub/third_party/pose_estimation/controlnet_aux
 	url = https://github.com/luethan2025/controlnet_aux
+[submodule "hub/third_party/shape_estimation/SMPLer-X"]
+	path = hub/third_party/shape_estimation/SMPLer-X
+	url = https://github.com/luethan2025/SMPLer-X.git
