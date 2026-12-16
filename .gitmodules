@@ -1,4 +1,4 @@
-[submodule "Real-ESRGAN"]
+[submodule "hub/third_party/super_resolution/Real-ESRGAN"]
 	path = hub/third_party/super_resolution/Real-ESRGAN
 	url = https://github.com/luethan2025/Real-ESRGAN.git
 [submodule "diffusers"]
