@@ -13,6 +13,6 @@
 [submodule "hub/third_party/shape_estimation/SMPLer-X"]
 	path = hub/third_party/shape_estimation/SMPLer-X
 	url = https://github.com/luethan2025/SMPLer-X.git
-[submodule "hub/third_party/shape-estimation/SMPLest-X"]
-	path = hub/third_party/shape-estimation/SMPLest-X
+[submodule "hub/third_party/shape_estimation/SMPLest-X"]
+	path = hub/third_party/shape_estimation/SMPLest-X
 	url = https://github.com/luethan2025/SMPLest-X.git
