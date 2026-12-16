@@ -2,7 +2,7 @@
 __pycache__/
 *.png
 *.jpg
-!datasets/**/dog/*.jpg
+!datasets/**/*.jpg
 *.jpeg
 *.mp4
 *.mp3
