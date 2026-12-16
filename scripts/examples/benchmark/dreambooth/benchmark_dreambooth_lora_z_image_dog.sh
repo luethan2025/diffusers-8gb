@@ -6,7 +6,7 @@ export CHECKPOINT_DIR="trained-sdxl-lora"
 export SPECIAL_TOKEN="sks"
 export CLASS_INSTANCE="dog"
 export OUTPUT_DIR="trained-z-image-lora"
-export BNB_QUANTIZATION_CONFIG_PATH="configs/bnb/train_dreambooth_lora_z_image.json"
+export BNB_QUANTIZATION_CONFIG_PATH="configs/bnb/dreambooth/train_dreambooth_lora_z_image.json"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
 python benchmark/dreambooth/test_lora_checkpoints_dreambooth_lora_z_image.py \
