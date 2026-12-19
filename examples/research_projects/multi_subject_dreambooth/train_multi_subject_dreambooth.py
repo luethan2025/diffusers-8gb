@@ -341,7 +341,7 @@ def parse_args(input_args=None):
     parser.add_argument(
         "--resolution",
         type=int,
-        default=512,
+        default=768,
         help=(
             "The resolution for input images, all the images in the train/validation dataset will be resized to this"
             " resolution"
@@ -356,9 +356,20 @@ def parse_args(input_args=None):
             " cropped. The images will be resized to the resolution first before cropping."
         ),
     )
-    parser.add_argument(
-        "--train_text_encoder", action="store_true", help="Whether to train LoRA adapters in the text encoder."
+    train_text_encoder_group = parser.add_mutually_exclusive_group()
+    train_text_encoder_group.add_argument(
+        "--train_text_encoder",
+        dest="train_text_encoder",
+        action="store_true",
+        help="Train LoRA adapters in the text encoder (enabled by default).",
     )
+    train_text_encoder_group.add_argument(
+        "--no_train_text_encoder",
+        dest="train_text_encoder",
+        action="store_false",
+        help="Disable LoRA adapter training in the text encoder.",
+    )
+    parser.set_defaults(train_text_encoder=True)
     parser.add_argument(
         "--train_batch_size", type=int, default=4, help="Batch size (per device) for the training dataloader."
     )
@@ -448,6 +459,15 @@ def parse_args(input_args=None):
     )
     parser.add_argument("--rank", type=int, default=4, help="The rank of the LoRA update matrices.")
     parser.add_argument("--lora_alpha", type=int, default=4, help="The alpha scaling value for LoRA.")
+    parser.add_argument(
+        "--lora_layers",
+        type=str,
+        default=None,
+        help=(
+            'Comma-separated U-Net modules to apply LoRA to, e.g. "to_k,to_q,to_v,to_out.0". '
+            "Defaults to the U-Net attention projections."
+        ),
+    )
     parser.add_argument("--lora_dropout", type=float, default=0.0, help="The dropout probability for LoRA layers.")
     parser.add_argument(
         "--bnb_quantization_config_path",
@@ -1103,13 +1123,18 @@ def main(args):
         unet = prepare_model_for_kbit_training(unet, use_gradient_checkpointing=False)
         unet.to(accelerator.device)
 
+    unet_target_modules = (
+        [layer.strip() for layer in args.lora_layers.split(",")]
+        if args.lora_layers is not None
+        else ["to_k", "to_q", "to_v", "to_out.0"]
+    )
     unet.add_adapter(
         LoraConfig(
             r=args.rank,
             lora_alpha=args.lora_alpha,
             lora_dropout=args.lora_dropout,
             init_lora_weights="gaussian",
-            target_modules=["to_k", "to_q", "to_v", "to_out.0"],
+            target_modules=unet_target_modules,
         )
     )
     if args.train_text_encoder:
@@ -1428,7 +1453,25 @@ def main(args):
             args.resume_from_checkpoint = None
         else:
             accelerator.print(f"Resuming from checkpoint {path}")
-            accelerator.load_state(join(args.output_dir, path))
+            checkpoint_dir = join(args.output_dir, path)
+            if args.train_text_encoder:
+                checkpoint_lora_state, _ = StableDiffusionLoraLoaderMixin.lora_state_dict(checkpoint_dir)
+                required_text_encoder_prefixes = ["text_encoder."]
+                if text_encoder_2 is not None:
+                    required_text_encoder_prefixes.append("text_encoder_2.")
+                missing_prefixes = [
+                    prefix
+                    for prefix in required_text_encoder_prefixes
+                    if not any(key.startswith(prefix) for key in checkpoint_lora_state)
+                ]
+                if missing_prefixes:
+                    raise ValueError(
+                        f"Cannot resume from {path}: the checkpoint has no LoRA weights for "
+                        f"{', '.join(missing_prefixes)}. It was saved without text-encoder training. "
+                        "Use a new output directory and start without resuming this checkpoint."
+                    )
+
+            accelerator.load_state(checkpoint_dir)
             global_step = int(path.split("-")[1])
 
             resume_global_step = global_step * args.gradient_accumulation_steps
