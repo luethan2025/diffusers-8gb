@@ -8,7 +8,7 @@ import warnings
 from os import environ, listdir, makedirs
 from os.path import basename, join
 from pathlib import Path
-from typing import List
+from typing import List, Optional
 
 import numpy as np
 import torch
@@ -46,6 +46,7 @@ from diffusers import (
     DiffusionPipeline,
     DPMSolverMultistepScheduler,
     StableDiffusionPipeline,
+    StableDiffusionXLPipeline,
     UNet2DConditionModel,
 )
 from diffusers.utils import (
@@ -88,7 +89,9 @@ def log_validation_images_to_tracker(
 #  argument is implemented.
 def generate_validation_images(
     text_encoder: Module,
+    text_encoder_2: Module,
     tokenizer: Module,
+    tokenizer_2: Module,
     unet: Module,
     vae: Module,
     arguments: argparse.Namespace,
@@ -102,16 +105,26 @@ def generate_validation_images(
     if text_encoder is not None:
         pipeline_args["text_encoder"] = accelerator.unwrap_model(text_encoder)
 
+    if text_encoder_2 is not None:
+        pipeline_args["text_encoder_2"] = accelerator.unwrap_model(text_encoder_2)
+
     if vae is not None:
         pipeline_args["vae"] = vae
 
     # create pipeline (note: unet and vae are loaded again in float32)
+    pipeline_components = {
+        "tokenizer": tokenizer,
+        "unet": accelerator.unwrap_model(unet),
+    }
+    if tokenizer_2 is not None:
+        pipeline_components["tokenizer_2"] = tokenizer_2
+
     pipeline = DiffusionPipeline.from_pretrained(
         arguments.pretrained_model_name_or_path,
-        tokenizer=tokenizer,
-        unet=accelerator.unwrap_model(unet),
         revision=arguments.revision,
+        variant=arguments.variant,
         torch_dtype=weight_dtype,
+        **pipeline_components,
         **pipeline_args,
     )
 
@@ -169,11 +182,17 @@ def generate_validation_images(
     return images_sets
 
 
-def import_model_class_from_model_name_or_path(pretrained_model_name_or_path: str, revision: str):
+def import_model_class_from_model_name_or_path(
+    pretrained_model_name_or_path: str,
+    revision: str,
+    variant: Optional[str] = None,
+    subfolder: str = "text_encoder",
+):
     text_encoder_config = PretrainedConfig.from_pretrained(
         pretrained_model_name_or_path,
-        subfolder="text_encoder",
+        subfolder=subfolder,
         revision=revision,
+        variant=variant,
     )
     model_class = text_encoder_config.architectures[0]
 
@@ -181,6 +200,10 @@ def import_model_class_from_model_name_or_path(pretrained_model_name_or_path: st
         from transformers import CLIPTextModel
 
         return CLIPTextModel
+    elif model_class == "CLIPTextModelWithProjection":
+        from transformers import CLIPTextModelWithProjection
+
+        return CLIPTextModelWithProjection
     elif model_class == "RobertaSeriesModelWithTransformation":
         from diffusers.pipelines.alt_diffusion.modeling_roberta_series import (
             RobertaSeriesModelWithTransformation,
@@ -191,7 +214,18 @@ def import_model_class_from_model_name_or_path(pretrained_model_name_or_path: st
         raise ValueError(f"{model_class} is not supported.")
 
 
-def cache_prompt_embeddings(prompts, tokenizer, text_encoder, device):
+def encode_prompt_embeddings(input_ids, text_encoder, input_ids_2=None, text_encoder_2=None):
+    if text_encoder_2 is None:
+        return text_encoder(input_ids)[0], None
+
+    prompt_output = text_encoder(input_ids, output_hidden_states=True)
+    prompt_output_2 = text_encoder_2(input_ids_2, output_hidden_states=True)
+    prompt_embeds = torch.cat([prompt_output.hidden_states[-2], prompt_output_2.hidden_states[-2]], dim=-1)
+    pooled_prompt_embeds = prompt_output_2[0]
+    return prompt_embeds, pooled_prompt_embeds
+
+
+def cache_prompt_embeddings(prompts, tokenizer, text_encoder, device, tokenizer_2=None, text_encoder_2=None):
     prompt_embeddings = {}
     for prompt in prompts:
         input_ids = tokenizer(
@@ -201,10 +235,28 @@ def cache_prompt_embeddings(prompts, tokenizer, text_encoder, device):
             max_length=tokenizer.model_max_length,
             return_tensors="pt",
         ).input_ids
-        key = tuple(input_ids[0].tolist())
+        input_ids_2 = None
+        if tokenizer_2 is not None:
+            input_ids_2 = tokenizer_2(
+                prompt,
+                truncation=True,
+                padding="max_length",
+                max_length=tokenizer_2.model_max_length,
+                return_tensors="pt",
+            ).input_ids
+        key = (tuple(input_ids[0].tolist()), None if input_ids_2 is None else tuple(input_ids_2[0].tolist()))
         if key not in prompt_embeddings:
             with torch.no_grad():
-                prompt_embeddings[key] = text_encoder(input_ids.to(device))[0][0].detach().cpu()
+                prompt_embeds, pooled_prompt_embeds = encode_prompt_embeddings(
+                    input_ids.to(device),
+                    text_encoder,
+                    None if input_ids_2 is None else input_ids_2.to(device),
+                    text_encoder_2,
+                )
+                prompt_embeddings[key] = (
+                    prompt_embeds[0].detach().cpu(),
+                    None if pooled_prompt_embeds is None else pooled_prompt_embeds[0].detach().cpu(),
+                )
     return prompt_embeddings
 
 
@@ -223,6 +275,12 @@ def parse_args(input_args=None):
         default=None,
         required=False,
         help="Revision of pretrained model identifier from huggingface.co/models.",
+    )
+    parser.add_argument(
+        "--variant",
+        type=str,
+        default=None,
+        help="Variant of the model files of the pretrained model identifier from huggingface.co/models, 'e.g.' fp16",
     )
     parser.add_argument(
         "--tokenizer_name",
@@ -596,6 +654,7 @@ class DreamBoothDataset(Dataset):
         instance_data_root,
         instance_prompt,
         tokenizer,
+        tokenizer_2=None,
         class_data_root=None,
         class_prompt=None,
         size=512,
@@ -604,6 +663,7 @@ class DreamBoothDataset(Dataset):
         self.size = size
         self.center_crop = center_crop
         self.tokenizer = tokenizer
+        self.tokenizer_2 = tokenizer_2
 
         self.instance_data_root = []
         self.instance_images_path = []
@@ -635,14 +695,29 @@ class DreamBoothDataset(Dataset):
                     self._length += self.num_class_images[i]
                 self.class_prompt.append(class_prompt[i])
 
-        self.image_transforms = transforms.Compose(
-            [
-                transforms.Resize(size, interpolation=transforms.InterpolationMode.BILINEAR),
-                transforms.CenterCrop(size) if center_crop else transforms.RandomCrop(size),
-                transforms.ToTensor(),
-                transforms.Normalize([0.5], [0.5]),
-            ]
-        )
+        self.resize = transforms.Resize(size, interpolation=transforms.InterpolationMode.BILINEAR)
+        self.normalize = transforms.Normalize([0.5], [0.5])
+
+    def _process_image(self, image):
+        original_size = (image.height, image.width)
+        image = self.resize(image)
+        if self.center_crop:
+            top = max(0, (image.height - self.size) // 2)
+            left = max(0, (image.width - self.size) // 2)
+        else:
+            top, left, _, _ = transforms.RandomCrop.get_params(image, (self.size, self.size))
+        image = transforms.functional.crop(image, top, left, self.size, self.size)
+        pixel_values = self.normalize(transforms.ToTensor()(image))
+        return pixel_values, original_size, (top, left)
+
+    def _tokenize(self, prompt, tokenizer):
+        return tokenizer(
+            prompt,
+            truncation=True,
+            padding="max_length",
+            max_length=tokenizer.model_max_length,
+            return_tensors="pt",
+        ).input_ids
 
     def __len__(self):
         return self._length
@@ -653,39 +728,46 @@ class DreamBoothDataset(Dataset):
             instance_image = Image.open(self.instance_images_path[i][index % self.num_instance_images[i]])
             if not instance_image.mode == "RGB":
                 instance_image = instance_image.convert("RGB")
-            example[f"instance_images_{i}"] = self.image_transforms(instance_image)
-            example[f"instance_prompt_ids_{i}"] = self.tokenizer(
-                self.instance_prompt[i],
-                truncation=True,
-                padding="max_length",
-                max_length=self.tokenizer.model_max_length,
-                return_tensors="pt",
-            ).input_ids
+            pixel_values, original_size, crop_top_left = self._process_image(instance_image)
+            example[f"instance_images_{i}"] = pixel_values
+            example[f"instance_original_sizes_{i}"] = torch.tensor(original_size)
+            example[f"instance_crop_top_lefts_{i}"] = torch.tensor(crop_top_left)
+            example[f"instance_prompt_ids_{i}"] = self._tokenize(self.instance_prompt[i], self.tokenizer)
+            if self.tokenizer_2 is not None:
+                example[f"instance_prompt_ids_2_{i}"] = self._tokenize(
+                    self.instance_prompt[i], self.tokenizer_2
+                )
 
         if self.class_data_root:
             for i in range(len(self.class_data_root)):
                 class_image = Image.open(self.class_images_path[i][index % self.num_class_images[i]])
                 if not class_image.mode == "RGB":
                     class_image = class_image.convert("RGB")
-                example[f"class_images_{i}"] = self.image_transforms(class_image)
-                example[f"class_prompt_ids_{i}"] = self.tokenizer(
-                    self.class_prompt[i],
-                    truncation=True,
-                    padding="max_length",
-                    max_length=self.tokenizer.model_max_length,
-                    return_tensors="pt",
-                ).input_ids
+                pixel_values, original_size, crop_top_left = self._process_image(class_image)
+                example[f"class_images_{i}"] = pixel_values
+                example[f"class_original_sizes_{i}"] = torch.tensor(original_size)
+                example[f"class_crop_top_lefts_{i}"] = torch.tensor(crop_top_left)
+                example[f"class_prompt_ids_{i}"] = self._tokenize(self.class_prompt[i], self.tokenizer)
+                if self.tokenizer_2 is not None:
+                    example[f"class_prompt_ids_2_{i}"] = self._tokenize(self.class_prompt[i], self.tokenizer_2)
 
         return example
 
 
 def collate_fn(num_instances, examples, with_prior_preservation=False):
     input_ids = []
+    input_ids_2 = []
     pixel_values = []
+    original_sizes = []
+    crop_top_lefts = []
 
     for i in range(num_instances):
         input_ids += [example[f"instance_prompt_ids_{i}"] for example in examples]
         pixel_values += [example[f"instance_images_{i}"] for example in examples]
+        original_sizes += [example[f"instance_original_sizes_{i}"] for example in examples]
+        crop_top_lefts += [example[f"instance_crop_top_lefts_{i}"] for example in examples]
+        if f"instance_prompt_ids_2_{i}" in examples[0]:
+            input_ids_2 += [example[f"instance_prompt_ids_2_{i}"] for example in examples]
 
     # Concat class and instance examples for prior preservation.
     # We do this to avoid doing two forward passes.
@@ -693,6 +775,10 @@ def collate_fn(num_instances, examples, with_prior_preservation=False):
         for i in range(num_instances):
             input_ids += [example[f"class_prompt_ids_{i}"] for example in examples]
             pixel_values += [example[f"class_images_{i}"] for example in examples]
+            original_sizes += [example[f"class_original_sizes_{i}"] for example in examples]
+            crop_top_lefts += [example[f"class_crop_top_lefts_{i}"] for example in examples]
+            if f"class_prompt_ids_2_{i}" in examples[0]:
+                input_ids_2 += [example[f"class_prompt_ids_2_{i}"] for example in examples]
 
     pixel_values = torch.stack(pixel_values)
     pixel_values = pixel_values.to(memory_format=torch.contiguous_format).float()
@@ -702,7 +788,11 @@ def collate_fn(num_instances, examples, with_prior_preservation=False):
     batch = {
         "input_ids": input_ids,
         "pixel_values": pixel_values,
+        "original_sizes": torch.stack(original_sizes),
+        "crop_top_lefts": torch.stack(crop_top_lefts),
     }
+    if input_ids_2:
+        batch["input_ids_2"] = torch.cat(input_ids_2, dim=0)
     return batch
 
 
@@ -878,6 +968,7 @@ def main(args):
                     torch_dtype=torch_dtype,
                     safety_checker=None,
                     revision=args.revision,
+                    variant=args.variant,
                 )
                 pipeline.set_progress_bar_config(disable=True)
 
@@ -919,6 +1010,9 @@ def main(args):
                 repo_id=args.hub_model_id or Path(args.output_dir).name, exist_ok=True, token=args.hub_token
             ).repo_id
 
+    model_config = DiffusionPipeline.load_config(args.pretrained_model_name_or_path, revision=args.revision)
+    is_sdxl = "text_encoder_2" in model_config
+
     # Load the tokenizer
     tokenizer = None
     if args.tokenizer_name:
@@ -931,15 +1025,48 @@ def main(args):
             use_fast=False,
         )
 
+    tokenizer_2 = None
+    if is_sdxl:
+        tokenizer_2 = AutoTokenizer.from_pretrained(
+            args.pretrained_model_name_or_path,
+            subfolder="tokenizer_2",
+            revision=args.revision,
+            use_fast=False,
+        )
+
     # import correct text encoder class
-    text_encoder_cls = import_model_class_from_model_name_or_path(args.pretrained_model_name_or_path, args.revision)
+    text_encoder_cls = import_model_class_from_model_name_or_path(
+        args.pretrained_model_name_or_path, args.revision, args.variant
+    )
+    text_encoder_cls_2 = (
+        import_model_class_from_model_name_or_path(
+            args.pretrained_model_name_or_path, args.revision, args.variant, subfolder="text_encoder_2"
+        )
+        if is_sdxl
+        else None
+    )
 
     # Load scheduler and models
     noise_scheduler = DDPMScheduler.from_pretrained(args.pretrained_model_name_or_path, subfolder="scheduler")
     text_encoder = text_encoder_cls.from_pretrained(
-        args.pretrained_model_name_or_path, subfolder="text_encoder", revision=args.revision
+        args.pretrained_model_name_or_path,
+        subfolder="text_encoder",
+        revision=args.revision,
+        variant=args.variant,
     )
-    vae = AutoencoderKL.from_pretrained(args.pretrained_model_name_or_path, subfolder="vae", revision=args.revision)
+    text_encoder_2 = (
+        text_encoder_cls_2.from_pretrained(
+            args.pretrained_model_name_or_path,
+            subfolder="text_encoder_2",
+            revision=args.revision,
+            variant=args.variant,
+        )
+        if text_encoder_cls_2 is not None
+        else None
+    )
+    vae = AutoencoderKL.from_pretrained(
+        args.pretrained_model_name_or_path, subfolder="vae", revision=args.revision, variant=args.variant
+    )
 
     weight_dtype = torch.float32
     if accelerator.mixed_precision == "fp16":
@@ -961,6 +1088,7 @@ def main(args):
         args.pretrained_model_name_or_path,
         subfolder="unet",
         revision=args.revision,
+        variant=args.variant,
         quantization_config=quantization_config,
         torch_dtype=weight_dtype,
         low_cpu_mem_usage=True,
@@ -969,6 +1097,8 @@ def main(args):
     vae.requires_grad_(False)
     unet.requires_grad_(False)
     text_encoder.requires_grad_(False)
+    if text_encoder_2 is not None:
+        text_encoder_2.requires_grad_(False)
     if quantization_config is not None:
         unet = prepare_model_for_kbit_training(unet, use_gradient_checkpointing=False)
         unet.to(accelerator.device)
@@ -1013,11 +1143,31 @@ def main(args):
                 target_modules=sorted(text_encoder_lora_targets),
             )
         )
+        if text_encoder_2 is not None:
+            text_encoder_2_lora_targets = {
+                name.rsplit(".", 1)[-1]
+                for name, module in text_encoder_2.named_modules()
+                if isinstance(module, torch.nn.Linear)
+                and name.rsplit(".", 1)[-1] in {"q_proj", "k_proj", "v_proj", "out_proj"}
+            }
+            if not text_encoder_2_lora_targets:
+                raise ValueError("No supported attention projection layers were found in the second text encoder.")
+            text_encoder_2.add_adapter(
+                LoraConfig(
+                    r=args.rank,
+                    lora_alpha=args.lora_alpha,
+                    lora_dropout=args.lora_dropout,
+                    init_lora_weights="gaussian",
+                    target_modules=sorted(text_encoder_2_lora_targets),
+                )
+            )
 
     if accelerator.mixed_precision == "fp16":
         models_to_cast = [unet]
         if args.train_text_encoder:
             models_to_cast.append(text_encoder)
+            if text_encoder_2 is not None:
+                models_to_cast.append(text_encoder_2)
         cast_training_params(models_to_cast, dtype=torch.float32)
 
     if args.enable_xformers_memory_efficient_attention:
@@ -1030,6 +1180,8 @@ def main(args):
         unet.enable_gradient_checkpointing()
         if args.train_text_encoder:
             text_encoder.gradient_checkpointing_enable()
+            if text_encoder_2 is not None:
+                text_encoder_2.gradient_checkpointing_enable()
 
     def unwrap_model(model):
         return accelerator.unwrap_model(model)
@@ -1040,30 +1192,48 @@ def main(args):
 
         unet_lora_layers = None
         text_encoder_lora_layers = None
+        text_encoder_2_lora_layers = None
         for model in models:
             if isinstance(model, type(unwrap_model(unet))):
                 unet_lora_layers = convert_state_dict_to_diffusers(get_peft_model_state_dict(model))
             elif args.train_text_encoder and isinstance(model, type(unwrap_model(text_encoder))):
                 text_encoder_lora_layers = convert_state_dict_to_diffusers(get_peft_model_state_dict(model))
+            elif args.train_text_encoder and text_encoder_2 is not None and isinstance(
+                model, type(unwrap_model(text_encoder_2))
+            ):
+                text_encoder_2_lora_layers = convert_state_dict_to_diffusers(get_peft_model_state_dict(model))
             else:
                 raise ValueError(f"Unexpected model in save hook: {model.__class__}")
             weights.pop()
 
-        StableDiffusionPipeline.save_lora_weights(
-            save_directory=output_dir,
-            unet_lora_layers=unet_lora_layers,
-            text_encoder_lora_layers=text_encoder_lora_layers,
-        )
+        if is_sdxl:
+            StableDiffusionXLPipeline.save_lora_weights(
+                save_directory=output_dir,
+                unet_lora_layers=unet_lora_layers,
+                text_encoder_lora_layers=text_encoder_lora_layers,
+                text_encoder_2_lora_layers=text_encoder_2_lora_layers,
+            )
+        else:
+            StableDiffusionPipeline.save_lora_weights(
+                save_directory=output_dir,
+                unet_lora_layers=unet_lora_layers,
+                text_encoder_lora_layers=text_encoder_lora_layers,
+            )
 
     def load_model_hook(models, input_dir):
         unet_model = None
         text_encoder_model = None
+        text_encoder_2_model = None
         while models:
             model = models.pop()
             if isinstance(model, type(unwrap_model(unet))):
                 unet_model = model
             elif args.train_text_encoder and isinstance(model, type(unwrap_model(text_encoder))):
                 text_encoder_model = model
+            elif args.train_text_encoder and text_encoder_2 is not None and isinstance(
+                model, type(unwrap_model(text_encoder_2))
+            ):
+                text_encoder_2_model = model
             else:
                 raise ValueError(f"Unexpected model in load hook: {model.__class__}")
 
@@ -1079,10 +1249,16 @@ def main(args):
             _set_state_dict_into_text_encoder(
                 lora_state_dict, prefix="text_encoder.", text_encoder=text_encoder_model
             )
+            if text_encoder_2_model is not None:
+                _set_state_dict_into_text_encoder(
+                    lora_state_dict, prefix="text_encoder_2.", text_encoder=text_encoder_2_model
+                )
         if args.mixed_precision == "fp16":
             models_to_cast = [unet_model]
             if args.train_text_encoder:
                 models_to_cast.append(text_encoder_model)
+                if text_encoder_2_model is not None:
+                    models_to_cast.append(text_encoder_2_model)
             cast_training_params(models_to_cast, dtype=torch.float32)
 
     accelerator.register_save_state_pre_hook(save_model_hook)
@@ -1115,7 +1291,11 @@ def main(args):
     params_to_optimize = [
         parameter
         for parameter in itertools.chain(
-            unet.parameters(), text_encoder.parameters() if args.train_text_encoder else ()
+            unet.parameters(),
+            text_encoder.parameters() if args.train_text_encoder else (),
+            text_encoder_2.parameters()
+            if args.train_text_encoder and text_encoder_2 is not None
+            else (),
         )
         if parameter.requires_grad
     ]
@@ -1131,6 +1311,7 @@ def main(args):
     train_dataset = DreamBoothDataset(
         instance_data_root=instance_data_dir,
         instance_prompt=instance_prompt,
+        tokenizer_2=tokenizer_2,
         class_data_root=class_data_dir,
         class_prompt=class_prompt,
         tokenizer=tokenizer,
@@ -1163,23 +1344,37 @@ def main(args):
     )
 
     # Prepare everything with our `accelerator`.
+    models_to_prepare = [unet]
     if args.train_text_encoder:
-        unet, text_encoder, optimizer, train_dataloader, lr_scheduler = accelerator.prepare(
-            unet, text_encoder, optimizer, train_dataloader, lr_scheduler
-        )
-    else:
-        unet, optimizer, train_dataloader, lr_scheduler = accelerator.prepare(
-            unet, optimizer, train_dataloader, lr_scheduler
-        )
+        models_to_prepare.append(text_encoder)
+        if text_encoder_2 is not None:
+            models_to_prepare.append(text_encoder_2)
+    prepared = accelerator.prepare(*models_to_prepare, optimizer, train_dataloader, lr_scheduler)
+    unet = prepared[0]
+    prepared_index = 1
+    if args.train_text_encoder:
+        text_encoder = prepared[prepared_index]
+        prepared_index += 1
+        if text_encoder_2 is not None:
+            text_encoder_2 = prepared[prepared_index]
+            prepared_index += 1
+    optimizer, train_dataloader, lr_scheduler = prepared[prepared_index:]
 
-    # Move vae and text_encoder to device and cast to weight_dtype
+    # Move vae and text encoders to device and cast to weight_dtype
     vae.to(accelerator.device, dtype=weight_dtype)
     if not args.train_text_encoder:
         text_encoder.to(accelerator.device, dtype=weight_dtype)
+        if text_encoder_2 is not None:
+            text_encoder_2.to(accelerator.device, dtype=weight_dtype)
         prompts = instance_prompt + (class_prompt if args.with_prior_preservation else [])
-        prompt_embeddings_cache = cache_prompt_embeddings(prompts, tokenizer, text_encoder, accelerator.device)
+        prompt_embeddings_cache = cache_prompt_embeddings(
+            prompts, tokenizer, text_encoder, accelerator.device, tokenizer_2, text_encoder_2
+        )
         text_encoder.to("cpu")
         del text_encoder
+        if text_encoder_2 is not None:
+            text_encoder_2.to("cpu")
+            del text_encoder_2
         if torch.cuda.is_available():
             torch.cuda.empty_cache()
 
@@ -1206,6 +1401,12 @@ def main(args):
     logger.info(f"  Total train batch size (w. parallel, distributed & accumulation) = {total_batch_size}")
     logger.info(f"  Gradient Accumulation steps = {args.gradient_accumulation_steps}")
     logger.info(f"  Total optimization steps = {args.max_train_steps}")
+    if quantization_config is not None:
+        logger.info("***** Quantization settings *****")
+        logger.info(f"  load_in_4bit = {quantization_config.load_in_4bit}")
+        logger.info(f"  bnb_4bit_quant_type = {quantization_config.bnb_4bit_quant_type}")
+        logger.info(f"  bnb_4bit_compute_dtype = {quantization_config.bnb_4bit_compute_dtype}")
+        logger.info(f"  bnb_4bit_use_double_quant = {quantization_config.bnb_4bit_use_double_quant}")
     global_step = 0
     first_epoch = 0
 
@@ -1242,6 +1443,8 @@ def main(args):
         unet.train()
         if args.train_text_encoder:
             text_encoder.train()
+            if text_encoder_2 is not None:
+                text_encoder_2.train()
         for step, batch in enumerate(train_dataloader):
             # Skip steps until we reach the resumed step
             if args.resume_from_checkpoint and epoch == first_epoch and step < resume_step:
@@ -1269,14 +1472,50 @@ def main(args):
 
                 # Get the text embedding for conditioning
                 if args.train_text_encoder:
-                    encoder_hidden_states = text_encoder(batch["input_ids"])[0]
+                    encoder_hidden_states, pooled_prompt_embeds = encode_prompt_embeddings(
+                        batch["input_ids"],
+                        text_encoder,
+                        batch.get("input_ids_2"),
+                        text_encoder_2,
+                    )
                 else:
-                    encoder_hidden_states = torch.stack(
-                        [prompt_embeddings_cache[tuple(input_ids.tolist())] for input_ids in batch["input_ids"]]
-                    ).to(accelerator.device)
+                    batch_prompt_ids = (
+                        zip(batch["input_ids"], batch["input_ids_2"])
+                        if "input_ids_2" in batch
+                        else ((input_ids, None) for input_ids in batch["input_ids"])
+                    )
+                    cached_embeddings = [
+                        prompt_embeddings_cache[
+                            (
+                                tuple(input_ids.tolist()),
+                                None if input_ids_2 is None else tuple(input_ids_2.tolist()),
+                            )
+                        ]
+                        for input_ids, input_ids_2 in batch_prompt_ids
+                    ]
+                    encoder_hidden_states = torch.stack([embedding[0] for embedding in cached_embeddings]).to(
+                        accelerator.device
+                    )
+                    pooled_prompt_embeds = (
+                        torch.stack([embedding[1] for embedding in cached_embeddings]).to(accelerator.device)
+                        if is_sdxl
+                        else None
+                    )
 
                 # Predict the noise residual
-                model_pred = unet(noisy_latents, time_steps, encoder_hidden_states).sample
+                added_cond_kwargs = None
+                if is_sdxl:
+                    target_sizes = torch.full_like(batch["original_sizes"], args.resolution)
+                    time_ids = torch.cat(
+                        [batch["original_sizes"], batch["crop_top_lefts"], target_sizes], dim=1
+                    ).to(device=accelerator.device, dtype=encoder_hidden_states.dtype)
+                    added_cond_kwargs = {"text_embeds": pooled_prompt_embeds, "time_ids": time_ids}
+                model_pred = unet(
+                    noisy_latents,
+                    time_steps,
+                    encoder_hidden_states,
+                    added_cond_kwargs=added_cond_kwargs,
+                ).sample
 
                 # Get the target for loss depending on the prediction type
                 if noise_scheduler.config.prediction_type == "epsilon":
@@ -1327,7 +1566,9 @@ def main(args):
                     ):
                         images_set = generate_validation_images(
                             text_encoder if args.train_text_encoder else None,
+                            text_encoder_2 if args.train_text_encoder and text_encoder_2 is not None else None,
                             tokenizer,
+                            tokenizer_2,
                             unet,
                             vae,
                             args,
@@ -1355,15 +1596,28 @@ def main(args):
             get_peft_model_state_dict(accelerator.unwrap_model(unet))
         )
         text_encoder_lora_layers = None
+        text_encoder_2_lora_layers = None
         if args.train_text_encoder:
             text_encoder_lora_layers = convert_state_dict_to_diffusers(
                 get_peft_model_state_dict(accelerator.unwrap_model(text_encoder))
             )
-        StableDiffusionPipeline.save_lora_weights(
-            save_directory=args.output_dir,
-            unet_lora_layers=unet_lora_layers,
-            text_encoder_lora_layers=text_encoder_lora_layers,
-        )
+            if text_encoder_2 is not None:
+                text_encoder_2_lora_layers = convert_state_dict_to_diffusers(
+                    get_peft_model_state_dict(accelerator.unwrap_model(text_encoder_2))
+                )
+        if is_sdxl:
+            StableDiffusionXLPipeline.save_lora_weights(
+                save_directory=args.output_dir,
+                unet_lora_layers=unet_lora_layers,
+                text_encoder_lora_layers=text_encoder_lora_layers,
+                text_encoder_2_lora_layers=text_encoder_2_lora_layers,
+            )
+        else:
+            StableDiffusionPipeline.save_lora_weights(
+                save_directory=args.output_dir,
+                unet_lora_layers=unet_lora_layers,
+                text_encoder_lora_layers=text_encoder_lora_layers,
+            )
 
         if args.push_to_hub:
             upload_folder(
