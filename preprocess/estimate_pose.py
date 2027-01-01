@@ -18,6 +18,11 @@ def parse_args(input_args=None):
         help="Pose estimator to use.",
     )
     parser.add_argument(
+        "--inference_on_cpu",
+        action="store_true",
+        help="Force inference to use the CPU, even when CUDA is available.",
+    )
+    parser.add_argument(
         "--instance_data_dir",
         type=str,
         default=None,
@@ -68,7 +73,9 @@ def main():
 
     os.makedirs(output_dir, exist_ok=True)
 
-    device = "cuda:0" if torch.cuda.is_available() else "cpu"
+    device = "cpu"
+    if not args.inference_on_cpu and torch.cuda.is_available():
+        device = "cuda:0"
     if args.estimator == "dwpose":
         from easy_dwpose import DWposeDetector
 
