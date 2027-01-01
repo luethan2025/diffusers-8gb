@@ -35,13 +35,6 @@ def parse_args(input_args=None):
         default="output",
         help="The output directory where skeleton images will be written to.",
     )
-    parser.add_argument(
-        "--resolution",
-        type=int,
-        default=768,
-        help="Reserved for future use; does not affect output resolution.",
-    )
-
     if input_args is not None:
         args = parser.parse_args(input_args)
     else:
