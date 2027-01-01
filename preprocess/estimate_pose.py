@@ -90,7 +90,7 @@ def main():
             )
 
         image_name, image_extension = os.path.splitext(os.path.basename(image_file))
-        output_path = os.path.join(output_dir, f"{image_name}_skeleton{image_extension}")
+        output_path = os.path.join(output_dir, f"{image_name}_pose{image_extension}")
         skeleton.save(output_path)
 
 
