@@ -9,7 +9,7 @@ export OUTPUT_DIR="trained-sdxl-lora"
 export BNB_QUANTIZATION_CONFIG_PATH="configs/bnb/dreambooth/train_dreambooth_lora_sdxl.json"
 export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
 
-python benchmark/dreambooth/test_lora_checkpoints_dreambooth_lora_sdxl.py \
+python benchmark/dreambooth/benchmark_lora_checkpoints_dreambooth_lora_sdxl.py \
   --pretrained_model_name_or_path=$MODEL_NAME \
   --mixed_precision="bf16" \
   --bnb_quantization_config_path="$BNB_QUANTIZATION_CONFIG_PATH" \
