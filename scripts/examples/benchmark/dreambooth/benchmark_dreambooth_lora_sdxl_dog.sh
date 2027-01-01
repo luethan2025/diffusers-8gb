@@ -1,7 +1,7 @@
 #!/bin/sh
 
 export MODEL_NAME="stabilityai/stable-diffusion-xl-base-1.0"
-export PROMPT_FILE="benchmark/dreambooth/prompts/test_lora_checkpoints_dreambooth.txt"
+export PROMPT_FILE="prompts/dreambooth/dreambooth.txt"
 export CHECKPOINT_DIR="trained-sdxl-lora"
 export SPECIAL_TOKEN="sks"
 export CLASS_INSTANCE="dog"
